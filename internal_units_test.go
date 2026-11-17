@@ -203,3 +203,34 @@ func FuzzProbeArg(f *testing.F) {
 		}
 	})
 }
+
+// TestRestoreSortOrder 两阶段排序还原（复检覆盖率补齐：评分 D7-1 残留 0%）：
+// 还原结果按 ids 序排列；空 sort 走 null 容错路径。
+func TestRestoreSortOrder(t *testing.T) {
+	s := freshStore(t)
+	items := []map[string]any{
+		{"_id": "u2", "name": "b"},
+		{"_id": "u1", "name": "a"},
+	}
+	ids := []any{"u1", "u2"}
+
+	restored, err := s.restoreSortOrder(items, ids, json.RawMessage(`{"name": 1}`))
+	if err != nil {
+		t.Fatalf("restoreSortOrder: %v", err)
+	}
+	if len(restored) != 2 {
+		t.Fatalf("应还原 2 条: %v", restored)
+	}
+	if restored[0]["_id"] != "u1" || restored[1]["_id"] != "u2" {
+		t.Fatalf("应按 ids 序还原（u1 在前）: %v", restored)
+	}
+
+	// 空 sort 传 null（store.go: len(sort)==0 → "null" 容错路径）
+	restored, err = s.restoreSortOrder(items, ids, nil)
+	if err != nil {
+		t.Fatalf("空 sort: %v", err)
+	}
+	if len(restored) != 2 {
+		t.Fatalf("空 sort 应原样还原 2 条: %v", restored)
+	}
+}
