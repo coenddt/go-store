@@ -37,17 +37,11 @@ type computeTable struct {
 }
 
 func (t *computeTable) getAsync(fnRef string) (AsyncComputeFunc, bool) {
-	t.mu.RLock()
-	defer t.mu.RUnlock()
-	f, ok := t.async[fnRef]
-	return f, ok
+	return getFromTable(t, t.async, fnRef)
 }
 
 func (t *computeTable) getSync(fnRef string) (SyncComputeFunc, bool) {
-	t.mu.RLock()
-	defer t.mu.RUnlock()
-	f, ok := t.syncF[fnRef]
-	return f, ok
+	return getFromTable(t, t.syncF, fnRef)
 }
 
 // handle -> table（core Registry 句柄与计算列执行体的关联）
@@ -68,8 +62,10 @@ func installComputeBridge() {
 // 返回值为非托管堆缓冲区（Rust 复制后调 freeTrampoline 释放）。
 // 参数定长 uintptr：Windows 的 syscall.NewCallback 不支持变参函数（变参 slice > uintptr）。
 func computeTrampoline(fnRefPtr, kind, payloadPtr uintptr) uintptr {
-	fnRef := cToGoString(unsafe.Pointer(fnRefPtr))
-	payload := cToGoString(unsafe.Pointer(payloadPtr))
+	// C 侧经回调传入的指针（NewCallback 定长 uintptr 契约）→ 重建 unsafe.Pointer
+	// 读参：被指向的是非托管堆缓冲区（GC 无涉），FFI 回调必需的整数重建。
+	fnRef := cToGoString(unsafe.Pointer(fnRefPtr))     //nolint:govet // 非托管堆指针重建（回调契约，GC 无涉）
+	payload := cToGoString(unsafe.Pointer(payloadPtr)) //nolint:govet // 非托管堆指针重建（回调契约，GC 无涉）
 
 	resp, err := dispatchCompute(fnRef, kind, payload)
 	if err != nil {

@@ -38,7 +38,15 @@ func TestInsertQueryUpdateRemove(t *testing.T) {
 	s := freshStore(t)
 	ctx := context.Background()
 
-	// insert
+	uid := testInsertAndVerify(t, s, ctx)
+	testQueryPaths(t, s, ctx, uid)
+	testUpdateProbeReentry(t, s, ctx, uid)
+	testDenyWriteRole(t, s, ctx, uid)
+	testRemoveArchive(t, s, ctx, uid)
+}
+
+// testInsertAndVerify insert：返回值校验 + idPrefix + timestamps，返回文档 _id。
+func testInsertAndVerify(t *testing.T, s *Store, ctx context.Context) string {
 	doc, err := s.Insert(ctx, "user", map[string]any{"name": "alice", "age": int64(30)}, nil)
 	if err != nil {
 		t.Fatalf("insert 失败: %v", err)
@@ -53,8 +61,11 @@ func TestInsertQueryUpdateRemove(t *testing.T) {
 	if _, ok := doc["createdAt"].(float64); !ok {
 		t.Fatalf("timestamps 应生效, got %T", doc["createdAt"])
 	}
+	return uid
+}
 
-	// query（GQL 条件 + 命名参数）
+// testQueryPaths query（GQL 条件 + 命名参数）与 query_one 命中/未命中。
+func testQueryPaths(t *testing.T, s *Store, ctx context.Context, uid string) {
 	rows, err := s.Query(ctx, "user($condition: @c0) { name, age }",
 		map[string]any{"c0": map[string]any{"age": map[string]any{"$gte": 18}}}, nil)
 	if err != nil {
@@ -64,21 +75,21 @@ func TestInsertQueryUpdateRemove(t *testing.T) {
 		t.Fatalf("query 结果 = %v", rows)
 	}
 
-	// query_one：命中
 	one, err := s.QueryOne(ctx, "user($condition: @c0)",
 		map[string]any{"c0": map[string]any{"_id": uid}}, nil)
 	if err != nil || one == nil {
 		t.Fatalf("query_one 应命中: %v %v", one, err)
 	}
 
-	// query_one：未命中
 	none, err := s.QueryOne(ctx, "user($condition: @c0)",
 		map[string]any{"c0": map[string]any{"_id": "nope"}}, nil)
 	if err != nil || none != nil {
 		t.Fatalf("query_one 未命中应返回 nil: %v %v", none, err)
 	}
+}
 
-	// update（探针重入路径）
+// testUpdateProbeReentry update 探针重入路径。
+func testUpdateProbeReentry(t *testing.T, s *Store, ctx context.Context, uid string) {
 	updated, err := s.Update(ctx, "user", map[string]any{"_id": uid},
 		map[string]any{"age": int64(31)}, nil)
 	if err != nil {
@@ -87,8 +98,11 @@ func TestInsertQueryUpdateRemove(t *testing.T) {
 	if updated == nil || updated["age"] != float64(31) {
 		t.Fatalf("update 结果 = %v", updated)
 	}
+}
 
-	// 权限：guest 写入拒绝（清单化语义：拒写清单显式承载，core ERR_NO_WRITE 原样透传）
+// testDenyWriteRole 权限：guest 写入拒绝（清单化语义：拒写清单显式承载，
+// core ERR_NO_WRITE 原样透传）。
+func testDenyWriteRole(t *testing.T, s *Store, ctx context.Context, uid string) {
 	if err := s.SetDenyWriteRoles([]string{"guest"}); err != nil {
 		t.Fatalf("SetDenyWriteRoles: %v", err)
 	}
@@ -97,8 +111,10 @@ func TestInsertQueryUpdateRemove(t *testing.T) {
 	if denied == nil {
 		t.Fatalf("guest 写入应被拒绝")
 	}
+}
 
-	// remove：归档 + 删除
+// testRemoveArchive remove：归档 + 删除计数 + 归档后源表为空。
+func testRemoveArchive(t *testing.T, s *Store, ctx context.Context, uid string) {
 	out, err := s.Remove(ctx, "user", map[string]any{"_id": uid}, nil)
 	if err != nil {
 		t.Fatalf("remove 失败: %v", err)
@@ -107,8 +123,7 @@ func TestInsertQueryUpdateRemove(t *testing.T) {
 		t.Fatalf("remove 计数 = %v", out)
 	}
 
-	// 归档后源表为空
-	rows, err = s.Query(ctx, "user { name }", nil, nil)
+	rows, err := s.Query(ctx, "user { name }", nil, nil)
 	if err != nil || len(rows) != 0 {
 		t.Fatalf("删除后应无数据: %v %v", rows, err)
 	}

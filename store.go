@@ -69,7 +69,7 @@ func Open(dsn string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("创建 core Registry 失败")
 	}
-	computeRegistries.Store(s.handle, s.computes)
+	computeRegistries.Store(s.currentHandle(), s.computes)
 	return s, nil
 }
 
@@ -86,12 +86,25 @@ func toNativeDSN(dsn string) (string, error) {
 	}
 }
 
-// Close 释放 core Registry 句柄与连接池。
+// currentHandle 取当前 Registry 句柄（RLock 读，与 Close 的写入互斥，
+// 消除句柄字段的并发读写数据竞争）。
+func (s *Store) currentHandle() uint64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.handle
+}
+
+// Close 释放 core Registry 句柄与连接池。句柄字段的读改写持写锁：
+// 关闭后新发起的调用经 currentHandle 有序读到 0（由 core 侧显式报错），
+// 不再与句柄使用构成无同步竞争。
 func (s *Store) Close() error {
-	if s.handle != 0 {
-		computeRegistries.Delete(s.handle)
-		rcoreRegistryDrop(s.handle)
-		s.handle = 0
+	s.mu.Lock()
+	h := s.handle
+	s.handle = 0
+	s.mu.Unlock()
+	if h != 0 {
+		computeRegistries.Delete(h)
+		rcoreRegistryDrop(h)
 	}
 	return s.db.Close()
 }
@@ -100,7 +113,9 @@ func (s *Store) Close() error {
 // core 侧自动派生 `<Name>Deleted` 归档表）。应先注册全部 schema 再发起查询。
 // idPrefix 同步缓存到宿主侧（insert 时 generate_id 用，对齐 host 的 reg.get(...).id_prefix）。
 func (s *Store) Register(defn map[string]any) error {
-	ret := rcoreRegistryRegister(s.handle, mustCArg(defn))
+	defnP := mustCArg(defn)
+	defer freeCArg(defnP) // 入参缓冲由宿主释放（Rust 侧裸读，不接管）
+	ret := rcoreRegistryRegister(s.currentHandle(), defnP)
 	if err := callFFIInto(ret, nil); err != nil {
 		return err
 	}
@@ -143,7 +158,7 @@ func (s *Store) SchemaFields(schema string) map[string]any {
 
 // ListSchemas 返回已注册 schema 名。
 func (s *Store) ListSchemas() ([]string, error) {
-	ret := rcoreRegistryList(s.handle)
+	ret := rcoreRegistryList(s.currentHandle())
 	var names []string
 	err := callFFIInto(ret, &names)
 	return names, err
@@ -152,17 +167,28 @@ func (s *Store) ListSchemas() ([]string, error) {
 // RegisterCompute 注册批量 asyncFn 计算列执行体（推荐形态：一次 FFI 往返处理一批）。
 // schema 中以 `{"asyncFn": true, "fnRef": "<name>"}` 声明（fnRef 缺省为计算列 key 名）。
 func (s *Store) RegisterCompute(fnRef string, fn AsyncComputeFunc) {
-	s.computes.mu.Lock()
-	defer s.computes.mu.Unlock()
-	s.computes.async[fnRef] = fn
+	setInTable(s.computes, s.computes.async, fnRef, fn)
 }
 
 // RegisterSyncCompute 注册逐文档同步 fn 计算列执行体。
 // schema 中以 `{"fn": true, "fnRef": "<name>"}` 声明。
 func (s *Store) RegisterSyncCompute(fnRef string, fn SyncComputeFunc) {
-	s.computes.mu.Lock()
-	defer s.computes.mu.Unlock()
-	s.computes.syncF[fnRef] = fn
+	setInTable(s.computes, s.computes.syncF, fnRef, fn)
+}
+
+// setInTable / getFromTable：computeTable 两个 map 的加锁读写公共通道
+// （async 与 syncF 的访问器同构，收敛到泛型避免双份锁样板）。
+func setInTable[T any](t *computeTable, m map[string]T, fnRef string, fn T) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	m[fnRef] = fn
+}
+
+func getFromTable[T any](t *computeTable, m map[string]T, fnRef string) (T, bool) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	f, ok := m[fnRef]
+	return f, ok
 }
 
 // queryPlan 对应 core QueryPlan::to_value。
@@ -222,7 +248,7 @@ func (s *Store) QueryWithCount(ctx context.Context, gql string, params map[strin
 	ctxP := mustCArg(actx)
 	defer freeCArg(ctxP)
 
-	ret := rcorePlanQueryWithCnt(s.handle, gqlP, paramsP, ctxP)
+	ret := rcorePlanQueryWithCnt(s.currentHandle(), gqlP, paramsP, ctxP)
 	// CountQueryPlan.to_value 把 query 字段打平 + 追加 countCommand/page/pageSize，
 	// 故一次解析同时覆盖 queryPlan 与分页扩展字段
 	var plan struct {
@@ -317,7 +343,7 @@ func (s *Store) plan(
 	ctxP := mustCArg(actx) // *Context 为 nil 时序列化为 null，core 视为无上下文
 	defer freeCArg(ctxP)
 	var plan queryPlan
-	if err := callFFIInto(f(s.handle, gqlP, paramsP, ctxP), &plan); err != nil {
+	if err := callFFIInto(f(s.currentHandle(), gqlP, paramsP, ctxP), &plan); err != nil {
 		return nil, err
 	}
 	return &plan, nil
@@ -411,7 +437,7 @@ func (s *Store) finalize(_ context.Context, postprocess json.RawMessage, items [
 		Items       []map[string]any `json:"items"`
 		AsyncFnRefs []string         `json:"asyncFnRefs"`
 	}
-	ret := rcoreFinalizePrepare(s.handle, postP, prepareP, ctxP)
+	ret := rcoreFinalizePrepare(s.currentHandle(), postP, prepareP, ctxP)
 	if err := callFFIInto(ret, &prep); err != nil {
 		return nil, err
 	}
@@ -458,7 +484,7 @@ func (s *Store) Insert(ctx context.Context, schema string, data map[string]any, 
 	}
 	defer freeCArg(idP)
 
-	ret := rcorePlanInsert(s.handle, schemaP, ctxP, dataP, now, idP)
+	ret := rcorePlanInsert(s.currentHandle(), schemaP, ctxP, dataP, now, idP)
 	var plan struct {
 		Command json.RawMessage `json:"command"`
 		Returns map[string]any  `json:"returns"`
@@ -516,7 +542,7 @@ func (s *Store) Update(ctx context.Context, schema string, condition, data map[s
 	defer freeCArg(notProbedP)
 
 	// ① 第一次规划（NotProbed）
-	ret := rcorePlanUpdate(s.handle, schemaP, ctxP, condP, dataP, now, notProbedP)
+	ret := rcorePlanUpdate(s.currentHandle(), schemaP, ctxP, condP, dataP, now, notProbedP)
 	var first struct {
 		Command    json.RawMessage `json:"command"`
 		NeedsProbe json.RawMessage `json:"needsProbe"`
@@ -534,7 +560,7 @@ func (s *Store) Update(ctx context.Context, schema string, condition, data map[s
 		}
 		probeP := mustCArg(probeArg(found))
 		defer freeCArg(probeP)
-		ret2 := rcorePlanUpdate(s.handle, schemaP, ctxP, condP, dataP, now, probeP)
+		ret2 := rcorePlanUpdate(s.currentHandle(), schemaP, ctxP, condP, dataP, now, probeP)
 		var second struct {
 			Command json.RawMessage `json:"command"`
 		}
@@ -569,7 +595,8 @@ func (s *Store) Update(ctx context.Context, schema string, condition, data map[s
 }
 
 // Remove 删除（归档编排：探针 → 关系谓词 preCommand → find 源文档 → 归档 → 删除）。
-// 返回 {deletedCount, archivedCount}。
+// 返回 {deletedCount, archivedCount}。各阶段拆分见 removePlan/removePreCommand/
+// removeArchive/removeDelete。
 func (s *Store) Remove(ctx context.Context, schema string, condition map[string]any, actx *Context) (map[string]any, error) {
 	schemaP, err := rawCFor(schema) // 裸字符串通道
 	if err != nil {
@@ -581,9 +608,43 @@ func (s *Store) Remove(ctx context.Context, schema string, condition map[string]
 	ctxP := mustCArg(actx)
 	defer freeCArg(ctxP)
 
+	plan, err := s.removePlan(ctx, schemaP, condP, ctxP)
+	if err != nil {
+		return nil, err
+	}
+	deleteCommand, ok := plan["deleteCommand"].(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("plan_remove 缺少 deleteCommand")
+	}
+
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("获取连接失败: %w", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	if err := s.removePreCommand(ctx, conn, deleteCommand); err != nil {
+		return nil, err
+	}
+	archivedCount, err := s.removeArchive(ctx, conn, schemaP, plan)
+	if err != nil {
+		return nil, err
+	}
+	deletedCount, err := s.removeDelete(ctx, conn, deleteCommand)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"deletedCount":  deletedCount,
+		"archivedCount": archivedCount,
+	}, nil
+}
+
+// removePlan 归档删除的两段规划（NotProbed 首规划 → 探针重入二次规划）。
+func (s *Store) removePlan(ctx context.Context, schemaP, condP, ctxArgP unsafe.Pointer) (map[string]any, error) {
 	notProbedP := mustCArg("not_probed")
 	defer freeCArg(notProbedP)
-	ret := rcorePlanRemove(s.handle, schemaP, ctxP, condP, notProbedP)
+	ret := rcorePlanRemove(s.currentHandle(), schemaP, ctxArgP, condP, notProbedP)
 	var plan map[string]any
 	if err := callFFIInto(ret, &plan); err != nil {
 		return nil, err
@@ -597,101 +658,102 @@ func (s *Store) Remove(ctx context.Context, schema string, condition map[string]
 		}
 		probeP := mustCArg(probeArg(found))
 		defer freeCArg(probeP)
-		ret2 := rcorePlanRemove(s.handle, schemaP, ctxP, condP, probeP)
+		ret2 := rcorePlanRemove(s.currentHandle(), schemaP, ctxArgP, condP, probeP)
 		plan = nil
 		if err := callFFIInto(ret2, &plan); err != nil {
 			return nil, err
 		}
 	}
+	return plan, nil
+}
 
-	deleteCommand, ok := plan["deleteCommand"].(map[string]any)
-	if !ok {
-		return nil, fmt.Errorf("plan_remove 缺少 deleteCommand")
+// removePreCommand 关系谓词段：preCommand（aggregate 取 _id）→ 替换 filter 中的
+// __REL_PRED_IDS__（原地改写 deleteCommand["filter"]）。
+func (s *Store) removePreCommand(ctx context.Context, conn *sql.Conn, deleteCommand map[string]any) error {
+	pre, ok := deleteCommand["preCommand"]
+	if !ok || pre == nil {
+		return nil
 	}
-
-	conn, err := s.db.Conn(ctx)
+	preB, err := json.Marshal(pre)
 	if err != nil {
-		return nil, fmt.Errorf("获取连接失败: %w", err)
+		return err
 	}
-	defer func() { _ = conn.Close() }()
-
-	// ② 关系谓词：preCommand（aggregate 取 _id）→ 替换 filter 中的 __REL_PRED_IDS__
-	if pre, ok := deleteCommand["preCommand"]; ok && pre != nil {
-		preB, err := json.Marshal(pre)
-		if err != nil {
-			return nil, err
-		}
-		t, err := s.translateCommand(preB)
-		if err != nil {
-			return nil, err
-		}
-		outcome, err := s.execTranslated(ctx, conn, t)
-		if err != nil {
-			return nil, err
-		}
-		if filter, ok := deleteCommand["filter"]; ok {
-			deleteCommand["filter"] = substituteIDs(filter, relPredIDsPlaceholder, outcome.Docs)
-		}
-	}
-
-	var archivedCount int64
-	// ③ 归档：findCommand 取源文档 → plan_archive_docs → 执行
-	if find, ok := plan["findCommand"]; ok && find != nil {
-		findB, err := json.Marshal(find)
-		if err != nil {
-			return nil, err
-		}
-		t, err := s.translateCommand(findB)
-		if err != nil {
-			return nil, err
-		}
-		outcome, err := s.execTranslated(ctx, conn, t)
-		if err != nil {
-			return nil, err
-		}
-		if len(outcome.Docs) > 0 {
-			archP := mustCArg(outcome.Docs)
-			defer freeCArg(archP)
-			ret := rcorePlanArchiveDocs(s.handle, schemaP, archP, nowMS())
-			var archivePlan map[string]any
-			if err := callFFIInto(ret, &archivePlan); err != nil {
-				return nil, err
-			}
-			if cmd, ok := archivePlan["command"]; ok && cmd != nil {
-				archB, err := json.Marshal(cmd)
-				if err != nil {
-					return nil, err
-				}
-				t, err := s.translateCommand(archB)
-				if err != nil {
-					return nil, err
-				}
-				arch, err := s.execTranslated(ctx, conn, t)
-				if err != nil {
-					return nil, err
-				}
-				archivedCount = arch.Changes
-			}
-		}
-	}
-
-	// ④ 删除
-	deleteB, err := json.Marshal(deleteCommand)
+	t, err := s.translateCommand(preB)
 	if err != nil {
-		return nil, err
-	}
-	t, err := s.translateCommand(deleteB)
-	if err != nil {
-		return nil, err
+		return err
 	}
 	outcome, err := s.execTranslated(ctx, conn, t)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	return map[string]any{
-		"deletedCount":  outcome.Changes,
-		"archivedCount": archivedCount,
-	}, nil
+	if filter, ok := deleteCommand["filter"]; ok {
+		deleteCommand["filter"] = substituteIDs(filter, relPredIDsPlaceholder, outcome.Docs)
+	}
+	return nil
+}
+
+// removeArchive 归档段：findCommand 取源文档 → plan_archive_docs → 执行，返回归档行数。
+func (s *Store) removeArchive(ctx context.Context, conn *sql.Conn, schemaP unsafe.Pointer, plan map[string]any) (int64, error) {
+	find, ok := plan["findCommand"]
+	if !ok || find == nil {
+		return 0, nil
+	}
+	findB, err := json.Marshal(find)
+	if err != nil {
+		return 0, err
+	}
+	t, err := s.translateCommand(findB)
+	if err != nil {
+		return 0, err
+	}
+	outcome, err := s.execTranslated(ctx, conn, t)
+	if err != nil {
+		return 0, err
+	}
+	if len(outcome.Docs) == 0 {
+		return 0, nil
+	}
+	archP := mustCArg(outcome.Docs)
+	defer freeCArg(archP)
+	ret := rcorePlanArchiveDocs(s.currentHandle(), schemaP, archP, nowMS())
+	var archivePlan map[string]any
+	if err := callFFIInto(ret, &archivePlan); err != nil {
+		return 0, err
+	}
+	cmd, ok := archivePlan["command"]
+	if !ok || cmd == nil {
+		return 0, nil
+	}
+	archB, err := json.Marshal(cmd)
+	if err != nil {
+		return 0, err
+	}
+	t, err = s.translateCommand(archB)
+	if err != nil {
+		return 0, err
+	}
+	arch, err := s.execTranslated(ctx, conn, t)
+	if err != nil {
+		return 0, err
+	}
+	return arch.Changes, nil
+}
+
+// removeDelete 执行删除命令，返回删除行数。
+func (s *Store) removeDelete(ctx context.Context, conn *sql.Conn, deleteCommand map[string]any) (int64, error) {
+	deleteB, err := json.Marshal(deleteCommand)
+	if err != nil {
+		return 0, err
+	}
+	t, err := s.translateCommand(deleteB)
+	if err != nil {
+		return 0, err
+	}
+	outcome, err := s.execTranslated(ctx, conn, t)
+	if err != nil {
+		return 0, err
+	}
+	return outcome.Changes, nil
 }
 
 // probeArg 把探针结果编码为 core Probe 契约（"no_result" / {"found":{...}}）。
@@ -740,52 +802,43 @@ func orEmpty(m map[string]any) map[string]any {
 
 // ── RBAC 动态策略（判决唯一在 core；本层零判决，仅透传配置与查询面） ──
 
-// SetRbac 注入 RBAC 策略（nil = 清除关闭）；解析失败显式报错（fail-fast）。
-// 注入后 plan 链路的拦截自动生效（core 判决）。
-func (s *Store) SetRbac(policy map[string]any) error {
-	arg, err := cArgFor(policy) // nil → "null"（清除）
+// setRegistryArg 四个 Registry 配置面（Rbac/ExemptRoles/DenyWriteRoles/UnconfiguredPolicy）
+// 的公共注入通道：v 序列化 → FFI 注入 → 信封解析。nil → "null"（清除语义，core 侧解释）。
+func (s *Store) setRegistryArg(v any, fn func(uint64, unsafe.Pointer) unsafe.Pointer) error {
+	arg, err := cArgFor(v)
 	if err != nil {
 		return err
 	}
 	defer freeCArg(arg)
-	return callFFIInto(rcoreRegistrySetRbac(s.handle, arg), nil)
+	return callFFIInto(fn(s.currentHandle(), arg), nil)
+}
+
+// SetRbac 注入 RBAC 策略（nil = 清除关闭）；解析失败显式报错（fail-fast）。
+// 注入后 plan 链路的拦截自动生效（core 判决）。
+func (s *Store) SetRbac(policy map[string]any) error {
+	return s.setRegistryArg(policy, rcoreRegistrySetRbac)
 }
 
 // SetExemptRoles 注入豁免角色清单（命中者在一切判决环节直接放行）。
 // 判决唯一在 core：本方法仅透传配置。默认空——无豁免（清单化语义，见迁移指南）。
 func (s *Store) SetExemptRoles(roles []string) error {
-	arg, err := cArgFor(roles)
-	if err != nil {
-		return err
-	}
-	defer freeCArg(arg)
-	return callFFIInto(rcoreRegistrySetExemptRoles(s.handle, arg), nil)
+	return s.setRegistryArg(roles, rcoreRegistrySetExemptRoles)
 }
 
 // SetDenyWriteRoles 注入拒写角色清单（命中者一切写路径拒绝，读不受影响）。
 func (s *Store) SetDenyWriteRoles(roles []string) error {
-	arg, err := cArgFor(roles)
-	if err != nil {
-		return err
-	}
-	defer freeCArg(arg)
-	return callFFIInto(rcoreRegistrySetDenyWriteRoles(s.handle, arg), nil)
+	return s.setRegistryArg(roles, rcoreRegistrySetDenyWriteRoles)
 }
 
 // SetUnconfiguredPolicy 设置未配置姿态（"open" / "closed"）；未知值由 core 显式报错。
 func (s *Store) SetUnconfiguredPolicy(policy string) error {
-	arg, err := cArgFor(policy)
-	if err != nil {
-		return err
-	}
-	defer freeCArg(arg)
-	return callFFIInto(rcoreRegistrySetUnconfiguredPolicy(s.handle, arg), nil)
+	return s.setRegistryArg(policy, rcoreRegistrySetUnconfiguredPolicy)
 }
 
 // RbacEnabled 返回 RBAC 策略是否已注入。
 func (s *Store) RbacEnabled() (bool, error) {
 	var enabled bool
-	if err := callFFIInto(rcoreRbacEnabled(s.handle), &enabled); err != nil {
+	if err := callFFIInto(rcoreRbacEnabled(s.currentHandle()), &enabled); err != nil {
 		return false, err
 	}
 	return enabled, nil
@@ -818,28 +871,29 @@ func (s *Store) RbacCan(model, action string, actx *Context) (bool, error) {
 	}
 	defer freeCArg(c)
 	var allowed bool
-	if err := callFFIInto(rcoreRbacCan(s.handle, m, a, c), &allowed); err != nil {
+	if err := callFFIInto(rcoreRbacCan(s.currentHandle(), m, a, c), &allowed); err != nil {
 		return false, err
 	}
 	return allowed, nil
 }
 
-// RbacReadableFields RBAC 叠加后的可读字段集（静态 ∩ readFields；null ctx → nil 不裁剪）。
-func (s *Store) RbacReadableFields(model string, actx *Context) ([]string, error) {
+// rbacFieldSet rbacFields 的返回型薄壳（RbacReadable/RbacWritable 公共通道）。
+func (s *Store) rbacFieldSet(fn func(uint64, unsafe.Pointer, unsafe.Pointer) unsafe.Pointer, model string, actx *Context) ([]string, error) {
 	var fields []string
-	if err := s.rbacFields(rcoreRbacReadable, model, actx, &fields); err != nil {
+	if err := s.rbacFields(fn, model, actx, &fields); err != nil {
 		return nil, err
 	}
 	return fields, nil
 }
 
+// RbacReadableFields RBAC 叠加后的可读字段集（静态 ∩ readFields；null ctx → nil 不裁剪）。
+func (s *Store) RbacReadableFields(model string, actx *Context) ([]string, error) {
+	return s.rbacFieldSet(rcoreRbacReadable, model, actx)
+}
+
 // RbacWritableFields RBAC 叠加后的可写字段集（静态 ∩ writeFields；null ctx → nil 不裁剪）。
 func (s *Store) RbacWritableFields(model string, actx *Context) ([]string, error) {
-	var fields []string
-	if err := s.rbacFields(rcoreRbacWritable, model, actx, &fields); err != nil {
-		return nil, err
-	}
-	return fields, nil
+	return s.rbacFieldSet(rcoreRbacWritable, model, actx)
 }
 
 func (s *Store) rbacFields(fn func(uint64, unsafe.Pointer, unsafe.Pointer) unsafe.Pointer, model string, actx *Context, out *[]string) error {
@@ -861,7 +915,7 @@ func (s *Store) rbacFields(fn func(uint64, unsafe.Pointer, unsafe.Pointer) unsaf
 		return err
 	}
 	defer freeCArg(c)
-	return callFFIInto(fn(s.handle, m, c), out)
+	return callFFIInto(fn(s.currentHandle(), m, c), out)
 }
 
 // RbacRowCondition RBAC 行级条件（ownerOnly/condition 的 OR 合并体）；
@@ -891,7 +945,7 @@ func (s *Store) RbacRowCondition(model, action string, actx *Context) (map[strin
 	}
 	defer freeCArg(c)
 	var cond map[string]any
-	if err := callFFIInto(rcoreRbacRowCond(s.handle, m, a, c), &cond); err != nil {
+	if err := callFFIInto(rcoreRbacRowCond(s.currentHandle(), m, a, c), &cond); err != nil {
 		return nil, err
 	}
 	return cond, nil

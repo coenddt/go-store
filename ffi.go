@@ -166,19 +166,18 @@ func callFFIInto(ret unsafe.Pointer, out any) error {
 }
 
 // cToGoString 复制 Rust 侧返回的 NUL 结尾 UTF-8 C 字符串。
+// 偏移走 unsafe.Add（指针算术不落 uintptr，GC 合规）。
 func cToGoString(p unsafe.Pointer) string {
 	if p == nil {
 		return ""
 	}
 	buf := make([]byte, 0, 64)
-	q := uintptr(p)
-	for {
-		b := *(*byte)(unsafe.Pointer(q))
+	for i := 0; ; i++ {
+		b := *(*byte)(unsafe.Add(p, i))
 		if b == 0 {
 			return string(buf)
 		}
 		buf = append(buf, b)
-		q++
 	}
 }
 
@@ -215,6 +214,8 @@ func freeCArg(p unsafe.Pointer) {
 }
 
 // allocCBytes 分配 NUL 结尾副本到非托管堆。
+// GlobalAlloc 返回的句柄是非 Go 堆地址（GC 不移动不回收），
+// 一次转换为 unsafe.Pointer 后用 unsafe.Add 填充（vet unsafeptr 对该句柄重建豁免标注）。
 func allocCBytes(s string) (unsafe.Pointer, error) {
 	b := make([]byte, len(s)+1)
 	copy(b, s)
@@ -222,10 +223,11 @@ func allocCBytes(s string) (unsafe.Pointer, error) {
 	if h == 0 {
 		return nil, fmt.Errorf("GlobalAlloc 失败: %v", callErr)
 	}
+	bp := unsafe.Pointer(h) //nolint:govet // GlobalAlloc 非托管句柄（非 Go 堆），FFI 必需重建
 	for i := range b {
-		*(*byte)(unsafe.Pointer(h + uintptr(i))) = b[i]
+		*(*byte)(unsafe.Add(bp, i)) = b[i]
 	}
-	return unsafe.Pointer(h), nil
+	return bp, nil
 }
 
 func globalFree(p uintptr) {
