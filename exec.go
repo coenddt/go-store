@@ -36,7 +36,12 @@ func (s *Store) translateCommand(cmd json.RawMessage) (*translated, error) {
 		return nil, err
 	}
 	defer freeCArg(backendP)
-	ret := rcoreTranslate(s.handle, backendP, mustCArg(json.RawMessage(cmd)))
+	cmdP, err := cArgFor(json.RawMessage(cmd))
+	if err != nil {
+		return nil, err
+	}
+	defer freeCArg(cmdP)
+	ret := rcoreTranslate(s.handle, backendP, cmdP)
 	data, err := callFFI(ret)
 	if err != nil {
 		return nil, err
@@ -114,7 +119,17 @@ func (s *Store) execTranslated(ctx context.Context, conn *sql.Conn, t *translate
 
 // restoreRows 调 core 的 restore_rows_json 把扁平行还原为嵌套文档。
 func (s *Store) restoreRows(rowShape json.RawMessage, rows []map[string]any) ([]map[string]any, error) {
-	ret := rcoreRestoreRowsJSON(mustCArg(json.RawMessage(rowShape)), mustCArg(rows))
+	shapeP, err := cArgFor(json.RawMessage(rowShape))
+	if err != nil {
+		return nil, err
+	}
+	defer freeCArg(shapeP)
+	rowsP, err := cArgFor(rows)
+	if err != nil {
+		return nil, err
+	}
+	defer freeCArg(rowsP)
+	ret := rcoreRestoreRowsJSON(shapeP, rowsP)
 	var docs []map[string]any
 	if err := callFFIInto(ret, &docs); err != nil {
 		return nil, err

@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 )
 
 // 内建列逻辑名（与 core schema/registry.rs 同源）
@@ -29,9 +30,16 @@ const (
 
 // pname 逻辑名 → SQLite 物理标识符。家族唯一算法在 core::naming（经 FFI），
 // 宿主不得自研 snake_case 转换；`_id` 与 `__` 前缀保留原名（core dialect::physical_of）。
+// core::naming 是纯函数（同输入恒同输出），翻译结果进程级缓存，消除建表
+// 反复执行时的逐字段 FFI 往返。
+var pnameCache sync.Map // logical string → physical string
+
 func pname(logical string) (string, error) {
 	if logical == "" || logical == "_id" || strings.HasPrefix(logical, "__") {
 		return logical, nil
+	}
+	if v, ok := pnameCache.Load(logical); ok {
+		return v.(string), nil
 	}
 	if err := load(); err != nil {
 		return "", err
@@ -50,6 +58,7 @@ func pname(logical string) (string, error) {
 	if err := callFFIInto(rcoreTranslateName(lp, bp), &out); err != nil {
 		return "", fmt.Errorf("逻辑名 %q 的物理名翻译失败: %w", logical, err)
 	}
+	pnameCache.Store(logical, out)
 	return out, nil
 }
 

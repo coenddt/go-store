@@ -4,6 +4,7 @@ package gostore
 
 import (
 	"context"
+	"database/sql"
 	"reflect"
 	"strings"
 	"testing"
@@ -188,6 +189,74 @@ func TestApplyWriteComputesChannel(t *testing.T) {
 	}
 	if _, err := s.ApplyWriteComputes("ghost", map[string]any{}); err == nil {
 		t.Fatalf("未注册 schema 应显式报错")
+	}
+}
+
+// TestOpenWithDBInject 注入式后端构造（跨端能力对齐 rust-store/host 多后端面）：
+// 注入 sqlite *sql.DB 全链路等价；空 backend / nil db 显式报错（禁静默回落）。
+// 未知 backend 由 core 在首条命令翻译时显式报错（判决唯一在 core）。
+func TestOpenWithDBInject(t *testing.T) {
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	s, err := OpenWithDB("sqlite", db)
+	if err != nil {
+		t.Fatalf("OpenWithDB(sqlite): %v", err)
+	}
+	defer func() { _ = s.Close() }()
+
+	if err := s.Register(userSchemaDefn()); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	if err := s.EnsureTables(userSchemaDefn()); err != nil {
+		t.Fatalf("EnsureTables: %v", err)
+	}
+	ctx := context.Background()
+	doc, err := s.Insert(ctx, "user", map[string]any{"name": "alice", "age": float64(30)}, nil)
+	if err != nil {
+		t.Fatalf("Insert: %v", err)
+	}
+	rows, err := s.Query(ctx, "user($condition: @c0) { name }",
+		map[string]any{"c0": map[string]any{"_id": doc["_id"]}}, nil)
+	if err != nil || len(rows) != 1 || rows[0]["name"] != "alice" {
+		t.Fatalf("注入连接全链路查询应等价: %v, %v", rows, err)
+	}
+
+	if _, err := OpenWithDB("", db); err == nil {
+		t.Fatalf("空 backend 应显式报错")
+	}
+	if _, err := OpenWithDB("sqlite", nil); err == nil {
+		t.Fatalf("nil db 应显式报错")
+	}
+}
+
+// TestSerializationErrorNotPanic FFI 入参不可序列化 → 显式报错而非 panic
+// （对齐 Node JSON.stringify 抛错 / Rust serde 返 Err 的同源契约；mustCArg panic 已废除）。
+func TestSerializationErrorNotPanic(t *testing.T) {
+	s := freshStore(t)
+	ctx := context.Background()
+	if _, err := s.Insert(ctx, "user", map[string]any{"name": make(chan int)}, nil); err == nil ||
+		!strings.Contains(err.Error(), "FFI 入参序列化失败") {
+		t.Fatalf("不可序列化 data 应显式报错: %v", err)
+	}
+	if _, err := s.Query(ctx, "user { name }", map[string]any{"c0": make(chan int)}, nil); err == nil {
+		t.Fatalf("不可序列化 params 应显式报错")
+	}
+}
+
+// userSchemaDefn 与 freshStore 同款的 user schema（注入式测试复用）。
+func userSchemaDefn() map[string]any {
+	return map[string]any{
+		"name":       "user",
+		"collection": "user",
+		"idPrefix":   "u",
+		"fields": map[string]any{
+			"name": map[string]any{"type": "string"},
+			"age":  map[string]any{"type": "number"},
+		},
 	}
 }
 

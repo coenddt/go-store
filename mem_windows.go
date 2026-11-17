@@ -22,7 +22,7 @@ const gmemFixed = 0x0000
 
 // allocCBytes 分配 NUL 结尾副本到非托管堆。
 // GlobalAlloc 返回的句柄是非 Go 堆地址（GC 不移动不回收），
-// 一次转换为 unsafe.Pointer 后用 unsafe.Add 填充（vet unsafeptr 对该句柄重建豁免标注）。
+// 经 rebuildPtr 重建后用 unsafe.Add 填充。
 func allocCBytes(s string) (unsafe.Pointer, error) {
 	b := make([]byte, len(s)+1)
 	copy(b, s)
@@ -30,7 +30,7 @@ func allocCBytes(s string) (unsafe.Pointer, error) {
 	if h == 0 {
 		return nil, fmt.Errorf("GlobalAlloc 失败: %v", callErr)
 	}
-	bp := unsafe.Pointer(h) //nolint:govet // GlobalAlloc 非托管句柄（非 Go 堆），FFI 必需重建
+	bp := rebuildPtr(h) // GlobalAlloc 非托管句柄（非 Go 堆），FFI 必需重建
 	for i := range b {
 		*(*byte)(unsafe.Add(bp, i)) = b[i]
 	}

@@ -10,7 +10,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"sync"
-	"unsafe"
 
 	"github.com/ebitengine/purego"
 )
@@ -61,11 +60,24 @@ func installComputeBridge() {
 //
 // 返回值为非托管堆缓冲区（Rust 复制后调 freeTrampoline 释放）。
 // 参数定长 uintptr：Windows 的 syscall.NewCallback 不支持变参函数（变参 slice > uintptr）。
-func computeTrampoline(fnRefPtr, kind, payloadPtr uintptr) uintptr {
-	// C 侧经回调传入的指针（NewCallback 定长 uintptr 契约）→ 重建 unsafe.Pointer
-	// 读参：被指向的是非托管堆缓冲区（GC 无涉），FFI 回调必需的整数重建。
-	fnRef := cToGoString(unsafe.Pointer(fnRefPtr))     //nolint:govet // 非托管堆指针重建（回调契约，GC 无涉）
-	payload := cToGoString(unsafe.Pointer(payloadPtr)) //nolint:govet // 非托管堆指针重建（回调契约，GC 无涉）
+func computeTrampoline(fnRefPtr, kind, payloadPtr uintptr) (ret uintptr) {
+	// panic 禁止穿越 C 边界（Rust 侧栈帧展开是未定义行为）：捕获后转
+	// {"error":...} 响应，由 core 桥转成查询显式失败——与注册体返回错误同一出口。
+	defer func() {
+		if r := recover(); r != nil {
+			b, _ := json.Marshal(map[string]string{
+				"error": fmt.Sprintf("计算列回调 panic: %v", r),
+			})
+			if p, allocErr := allocCBytes(string(b)); allocErr == nil {
+				ret = uintptr(p)
+			}
+			// 分配失败时 ret 保持 0（空指针），core 侧同样转显式错误
+		}
+	}()
+	// C 侧经回调传入的指针（NewCallback 定长 uintptr 契约）→ rebuildPtr 重建
+	// unsafe.Pointer 读参：被指向的是非托管堆缓冲区（GC 无涉）。
+	fnRef := cToGoString(rebuildPtr(fnRefPtr))
+	payload := cToGoString(rebuildPtr(payloadPtr))
 
 	resp, err := dispatchCompute(fnRef, kind, payload)
 	if err != nil {

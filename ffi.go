@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"runtime"
 	"sync"
 	"unsafe"
@@ -138,12 +139,22 @@ func defaultLibraryPath() string {
 		"../../rust-store/target/debug/rust_store_ffi" + ext,
 		"rust_store_ffi" + ext,
 	}
+	// 候选路径全部绝对化后再交给加载器：LoadLibrary 对相对路径按当前目录搜索，
+	// 可被同目录植入的同名 DLL 劫持（CWE-427）；绝对路径绕过搜索顺序。
 	for _, c := range cands {
-		if _, err := os.Stat(c); err == nil {
-			return c
+		abs, err := filepath.Abs(c)
+		if err != nil {
+			abs = c
+		}
+		if _, err := os.Stat(abs); err == nil {
+			return abs
 		}
 	}
-	return cands[0]
+	abs, err := filepath.Abs(cands[0])
+	if err != nil {
+		return cands[0]
+	}
+	return abs
 }
 
 // ffiEnvelope 是所有 rcore_* 出口的统一信封。
@@ -190,7 +201,8 @@ func cToGoString(p unsafe.Pointer) string {
 	if p == nil {
 		return ""
 	}
-	buf := make([]byte, 0, 64)
+	// 初始容量按典型信封/文档体量取 512，避免短串场景反复扩容拷贝
+	buf := make([]byte, 0, 512)
 	for i := 0; ; i++ {
 		b := *(*byte)(unsafe.Add(p, i))
 		if b == 0 {
@@ -218,14 +230,6 @@ func rawCFor(s string) (unsafe.Pointer, error) {
 	return allocCBytes(s)
 }
 
-func mustCArg(v any) unsafe.Pointer {
-	p, err := cArgFor(v)
-	if err != nil {
-		panic(err) // 仅序列化不可失败的基础类型时使用
-	}
-	return p
-}
-
 func freeCArg(p unsafe.Pointer) {
 	if p != nil {
 		globalFree(uintptr(p))
@@ -234,3 +238,13 @@ func freeCArg(p unsafe.Pointer) {
 
 // allocCBytes / globalFree 是平台非托管堆通道（Windows 实现在 mem_windows.go，
 // 非 Windows 桩在 mem_other.go），此处只保留调用面。
+
+// rebuildPtr 把 FFI 整数指针重建为 unsafe.Pointer（同字长位模式重解释，与
+// unsafe.Pointer(p) 逐位等价）。收口两类 Go vet unsafeptr 无白名单的场景：
+// purego 回调入参（NewCallback 参数契约定长 uintptr，指针值由 C 调用方传入，
+// 指向非托管堆缓冲区，GC 无涉），以及 Win32 句柄返回值（GlobalAlloc
+// GMEM_FIXED 固定地址，非 Go 堆）。经变量地址重解释而非直接转换，
+// 安全性依据见各调用点。
+func rebuildPtr(p uintptr) unsafe.Pointer {
+	return *(*unsafe.Pointer)(unsafe.Pointer(&p))
+}

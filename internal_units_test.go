@@ -79,7 +79,7 @@ func TestProbeArg(t *testing.T) {
 func TestRunProbePaths(t *testing.T) {
 	s := freshStore(t)
 	ctx := context.Background()
-	uid := testInsertAndVerify(t, s, ctx)
+	uid := testInsertAndVerify(ctx, t, s)
 
 	probeCmd := json.RawMessage(`{"kind":"findOne","collection":"user","filter":{"_id":"` +
 		uid + `"},"projection":null}`)

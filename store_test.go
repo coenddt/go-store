@@ -38,15 +38,15 @@ func TestInsertQueryUpdateRemove(t *testing.T) {
 	s := freshStore(t)
 	ctx := context.Background()
 
-	uid := testInsertAndVerify(t, s, ctx)
-	testQueryPaths(t, s, ctx, uid)
-	testUpdateProbeReentry(t, s, ctx, uid)
-	testDenyWriteRole(t, s, ctx, uid)
-	testRemoveArchive(t, s, ctx, uid)
+	uid := testInsertAndVerify(ctx, t, s)
+	testQueryPaths(ctx, t, s, uid)
+	testUpdateProbeReentry(ctx, t, s, uid)
+	testDenyWriteRole(ctx, t, s, uid)
+	testRemoveArchive(ctx, t, s, uid)
 }
 
 // testInsertAndVerify insert：返回值校验 + idPrefix + timestamps，返回文档 _id。
-func testInsertAndVerify(t *testing.T, s *Store, ctx context.Context) string {
+func testInsertAndVerify(ctx context.Context, t *testing.T, s *Store) string {
 	doc, err := s.Insert(ctx, "user", map[string]any{"name": "alice", "age": int64(30)}, nil)
 	if err != nil {
 		t.Fatalf("insert 失败: %v", err)
@@ -65,7 +65,7 @@ func testInsertAndVerify(t *testing.T, s *Store, ctx context.Context) string {
 }
 
 // testQueryPaths query（GQL 条件 + 命名参数）与 query_one 命中/未命中。
-func testQueryPaths(t *testing.T, s *Store, ctx context.Context, uid string) {
+func testQueryPaths(ctx context.Context, t *testing.T, s *Store, uid string) {
 	rows, err := s.Query(ctx, "user($condition: @c0) { name, age }",
 		map[string]any{"c0": map[string]any{"age": map[string]any{"$gte": 18}}}, nil)
 	if err != nil {
@@ -89,7 +89,7 @@ func testQueryPaths(t *testing.T, s *Store, ctx context.Context, uid string) {
 }
 
 // testUpdateProbeReentry update 探针重入路径。
-func testUpdateProbeReentry(t *testing.T, s *Store, ctx context.Context, uid string) {
+func testUpdateProbeReentry(ctx context.Context, t *testing.T, s *Store, uid string) {
 	updated, err := s.Update(ctx, "user", map[string]any{"_id": uid},
 		map[string]any{"age": int64(31)}, nil)
 	if err != nil {
@@ -102,7 +102,7 @@ func testUpdateProbeReentry(t *testing.T, s *Store, ctx context.Context, uid str
 
 // testDenyWriteRole 权限：guest 写入拒绝（清单化语义：拒写清单显式承载，
 // core ERR_NO_WRITE 原样透传）。
-func testDenyWriteRole(t *testing.T, s *Store, ctx context.Context, uid string) {
+func testDenyWriteRole(ctx context.Context, t *testing.T, s *Store, uid string) {
 	if err := s.SetDenyWriteRoles([]string{"guest"}); err != nil {
 		t.Fatalf("SetDenyWriteRoles: %v", err)
 	}
@@ -114,7 +114,7 @@ func testDenyWriteRole(t *testing.T, s *Store, ctx context.Context, uid string) 
 }
 
 // testRemoveArchive remove：归档 + 删除计数 + 归档后源表为空。
-func testRemoveArchive(t *testing.T, s *Store, ctx context.Context, uid string) {
+func testRemoveArchive(ctx context.Context, t *testing.T, s *Store, uid string) {
 	out, err := s.Remove(ctx, "user", map[string]any{"_id": uid}, nil)
 	if err != nil {
 		t.Fatalf("remove 失败: %v", err)

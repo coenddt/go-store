@@ -14,3 +14,4 @@
 .vscode/
 *.swp
 Thumbs.db
+.video_agent/
