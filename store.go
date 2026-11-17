@@ -156,12 +156,39 @@ func (s *Store) SchemaFields(schema string) map[string]any {
 	return s.fieldsDef[schema]
 }
 
+// SchemaDefinition 返回 schema 的只读定义导出（core 判决：name/collection/fields；
+// fields 按声明序，值为 type/required/default/read/write/fields/strategy/dim/metric）。
+// 未注册 schema 由 core 显式报错（禁静默）。
+func (s *Store) SchemaDefinition(name string) (map[string]any, error) {
+	p, err := rawCFor(name)
+	if err != nil {
+		return nil, err
+	}
+	defer freeCArg(p)
+	var defn map[string]any
+	if err := callFFIInto(rcoreRegistryDefinition(s.currentHandle(), p), &defn); err != nil {
+		return nil, err
+	}
+	return defn, nil
+}
+
 // ListSchemas 返回已注册 schema 名。
 func (s *Store) ListSchemas() ([]string, error) {
 	ret := rcoreRegistryList(s.currentHandle())
 	var names []string
 	err := callFFIInto(ret, &names)
 	return names, err
+}
+
+// Unregister 注销 schema（判决唯一在 core：未知 name 幂等成功——回滚/补偿清单可
+// 整份重放；本次注册派生的归档项一并清理，同名重注册版本号从 1 重新计数）。
+func (s *Store) Unregister(name string) error {
+	p, err := rawCFor(name)
+	if err != nil {
+		return err
+	}
+	defer freeCArg(p)
+	return callFFIInto(rcoreRegistryUnregister(s.currentHandle(), p), nil)
 }
 
 // RegisterCompute 注册批量 asyncFn 计算列执行体（推荐形态：一次 FFI 往返处理一批）。
@@ -174,6 +201,28 @@ func (s *Store) RegisterCompute(fnRef string, fn AsyncComputeFunc) {
 // schema 中以 `{"fn": true, "fnRef": "<name>"}` 声明。
 func (s *Store) RegisterSyncCompute(fnRef string, fn SyncComputeFunc) {
 	setInTable(s.computes, s.computes.syncF, fnRef, fn)
+}
+
+// ApplyWriteComputes 写路径结果回喂（仅同步计算列，不补默认值）：对
+// returnDocument: AFTER 取回的完整落库文档叠加 fn 计算列。
+// 与 Rust host 同规：本通道 fn_registry 传 None，schema 声明 fn: true 时
+// core 显式报错、不静默跳过（D1：默认值只在 insert 物化一次）。
+func (s *Store) ApplyWriteComputes(schemaName string, doc map[string]any) (map[string]any, error) {
+	sp, err := rawCFor(schemaName)
+	if err != nil {
+		return nil, err
+	}
+	defer freeCArg(sp)
+	dp, err := cArgFor(doc)
+	if err != nil {
+		return nil, err
+	}
+	defer freeCArg(dp)
+	var out map[string]any
+	if err := callFFIInto(rcoreApplyWriteComputes(s.currentHandle(), sp, dp), &out); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // setInTable / getFromTable：computeTable 两个 map 的加锁读写公共通道
@@ -833,6 +882,26 @@ func (s *Store) SetDenyWriteRoles(roles []string) error {
 // SetUnconfiguredPolicy 设置未配置姿态（"open" / "closed"）；未知值由 core 显式报错。
 func (s *Store) SetUnconfiguredPolicy(policy string) error {
 	return s.setRegistryArg(policy, rcoreRegistrySetUnconfiguredPolicy)
+}
+
+// SetRequireContext 开关「上下文强制」（默认关闭 = fail-open，与双宿主一致）。
+// 开启后：所有查询/写入在 ctx 缺失时报 ERR_NO_CONTEXT（fail-secure）；内部调用
+// 须显式传 {"internal": true} 系统上下文。判决唯一在 core，本方法仅配置注入。
+func (s *Store) SetRequireContext(require bool) error {
+	var flag int32
+	if require {
+		flag = 1
+	}
+	return callFFIInto(rcoreRegistrySetRequireCtx(s.currentHandle(), flag), nil)
+}
+
+// RequireContext 返回「上下文强制」开关当前值（对齐 Node 宿主 requireContext()）。
+func (s *Store) RequireContext() (bool, error) {
+	var need bool
+	if err := callFFIInto(rcoreRegistryRequireCtx(s.currentHandle()), &need); err != nil {
+		return false, err
+	}
+	return need, nil
 }
 
 // RbacEnabled 返回 RBAC 策略是否已注入。

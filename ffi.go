@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 	"sync"
 	"unsafe"
 
@@ -24,6 +25,11 @@ var (
 	rcoreRegistryDrop                  func(handle uint64)
 	rcoreRegistryRegister              func(handle uint64, defn unsafe.Pointer) unsafe.Pointer
 	rcoreRegistryList                  func(handle uint64) unsafe.Pointer
+	rcoreRegistryUnregister            func(handle uint64, name unsafe.Pointer) unsafe.Pointer
+	rcoreRegistrySetRequireCtx         func(handle uint64, require int32) unsafe.Pointer
+	rcoreRegistryRequireCtx            func(handle uint64) unsafe.Pointer
+	rcoreRegistryDefinition            func(handle uint64, name unsafe.Pointer) unsafe.Pointer
+	rcoreApplyWriteComputes            func(handle uint64, schema, doc unsafe.Pointer) unsafe.Pointer
 	rcorePlanQuery                     func(handle uint64, gql, params, ctx unsafe.Pointer) unsafe.Pointer
 	rcorePlanQueryOne                  func(handle uint64, gql, params, ctx unsafe.Pointer) unsafe.Pointer
 	rcorePlanQueryWithCnt              func(handle uint64, gql, params, ctx unsafe.Pointer) unsafe.Pointer
@@ -77,6 +83,11 @@ func load() error {
 		bind(&rcoreRegistryDrop, "rcore_registry_drop")
 		bind(&rcoreRegistryRegister, "rcore_registry_register")
 		bind(&rcoreRegistryList, "rcore_registry_list")
+		bind(&rcoreRegistryUnregister, "rcore_registry_unregister")
+		bind(&rcoreRegistrySetRequireCtx, "rcore_registry_set_require_context")
+		bind(&rcoreRegistryRequireCtx, "rcore_registry_require_context")
+		bind(&rcoreRegistryDefinition, "rcore_registry_definition")
+		bind(&rcoreApplyWriteComputes, "rcore_apply_write_computes")
 		bind(&rcorePlanQuery, "rcore_plan_query")
 		bind(&rcorePlanQueryOne, "rcore_plan_query_one")
 		bind(&rcorePlanQueryWithCnt, "rcore_plan_query_with_count")
@@ -108,16 +119,24 @@ func load() error {
 }
 
 // defaultLibraryPath 探测 core-ffi 构建产物（release 优先于 debug；支持 RUST_STORE_FFI 覆盖）。
+// 库后缀按平台：Windows .dll（行为不变），Unix 系 .so / .dylib。
 func defaultLibraryPath() string {
 	if v := os.Getenv("RUST_STORE_FFI"); v != "" {
 		return v
 	}
+	ext := ".dll"
+	switch runtime.GOOS {
+	case "darwin":
+		ext = ".dylib"
+	case "linux", "freebsd", "netbsd":
+		ext = ".so"
+	}
 	cands := []string{
-		"../rust-store/target/release/rust_store_ffi.dll",
-		"../rust-store/target/debug/rust_store_ffi.dll",
-		"../../rust-store/target/release/rust_store_ffi.dll",
-		"../../rust-store/target/debug/rust_store_ffi.dll",
-		"rust_store_ffi.dll",
+		"../rust-store/target/release/rust_store_ffi" + ext,
+		"../rust-store/target/debug/rust_store_ffi" + ext,
+		"../../rust-store/target/release/rust_store_ffi" + ext,
+		"../../rust-store/target/debug/rust_store_ffi" + ext,
+		"rust_store_ffi" + ext,
 	}
 	for _, c := range cands {
 		if _, err := os.Stat(c); err == nil {
@@ -213,25 +232,5 @@ func freeCArg(p unsafe.Pointer) {
 	}
 }
 
-// allocCBytes 分配 NUL 结尾副本到非托管堆。
-// GlobalAlloc 返回的句柄是非 Go 堆地址（GC 不移动不回收），
-// 一次转换为 unsafe.Pointer 后用 unsafe.Add 填充（vet unsafeptr 对该句柄重建豁免标注）。
-func allocCBytes(s string) (unsafe.Pointer, error) {
-	b := make([]byte, len(s)+1)
-	copy(b, s)
-	h, _, callErr := procGlobalAlloc.Call(gmemFixed, uintptr(len(b)))
-	if h == 0 {
-		return nil, fmt.Errorf("GlobalAlloc 失败: %v", callErr)
-	}
-	bp := unsafe.Pointer(h) //nolint:govet // GlobalAlloc 非托管句柄（非 Go 堆），FFI 必需重建
-	for i := range b {
-		*(*byte)(unsafe.Add(bp, i)) = b[i]
-	}
-	return bp, nil
-}
-
-func globalFree(p uintptr) {
-	if p != 0 {
-		_, _, _ = procGlobalFree.Call(p)
-	}
-}
+// allocCBytes / globalFree 是平台非托管堆通道（Windows 实现在 mem_windows.go，
+// 非 Windows 桩在 mem_other.go），此处只保留调用面。
