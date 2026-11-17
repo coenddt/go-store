@@ -68,7 +68,7 @@ func newStore(backend string, db *sql.DB) (*Store, error) {
 		fieldsDef: map[string]map[string]any{},
 		computes:  &computeTable{async: map[string]AsyncComputeFunc{}, syncF: map[string]SyncComputeFunc{}},
 	}
-	s.rng.s = uint64(nowMS()) ^ 0x9E3779B97F4A7C15
+	s.rng.s = uint64(nowMS()) ^ 0x9E3779B97F4A7C15 // #nosec G115 —— UnixMilli 恒为非负毫秒值，int64→uint64 无损
 	if s.handle == 0 {
 		_ = db.Close()
 		return nil, fmt.Errorf("创建 core Registry 失败")

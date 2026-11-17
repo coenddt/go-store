@@ -246,5 +246,5 @@ func freeCArg(p unsafe.Pointer) {
 // GMEM_FIXED 固定地址，非 Go 堆）。经变量地址重解释而非直接转换，
 // 安全性依据见各调用点。
 func rebuildPtr(p uintptr) unsafe.Pointer {
-	return *(*unsafe.Pointer)(unsafe.Pointer(&p))
+	return *(*unsafe.Pointer)(unsafe.Pointer(&p)) // #nosec G103 —— FFI ABI 必需模式（purego 回调入参 / Win32 句柄，非托管堆指针，安全性依据见上）
 }

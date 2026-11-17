@@ -57,5 +57,5 @@ func nowMS() int64 {
 
 // generateID 生成一个 schema ID（对齐 id.rs generate_id）。
 func (x *xorshift) generateID(prefix string) string {
-	return fmt.Sprintf("%s%s%s", prefix, toBase36(uint64(nowMS())), x.rand8())
+	return fmt.Sprintf("%s%s%s", prefix, toBase36(uint64(nowMS())), x.rand8()) // #nosec G115 —— 同 store.go：UnixMilli 恒非负，转换无损
 }
