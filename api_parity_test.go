@@ -264,7 +264,12 @@ func userSchemaDefn() map[string]any {
 // 定义树 / schema 清单 / 豁免角色 / 未配置姿态 / RBAC 可写字段。
 func TestRegistryProjectionSurfaces(t *testing.T) {
 	s := freshStore(t)
+	testRegistryProjectionReads(t, s)
+	testRegistryProjectionRBAC(t, s)
+}
 
+// testRegistryProjectionReads 只读投射面：fields 键列表（字母序）/ 定义树 / schema 清单。
+func testRegistryProjectionReads(t *testing.T, s *Store) {
 	if keys := s.SchemaFieldsKeys("user"); !reflect.DeepEqual(keys, []string{"age", "name"}) {
 		t.Fatalf("SchemaFieldsKeys 应为字母序 [age name]: %v", keys)
 	}
@@ -293,7 +298,10 @@ func TestRegistryProjectionSurfaces(t *testing.T) {
 	if !hasUser {
 		t.Fatalf("ListSchemas 应含 user: %v", names)
 	}
+}
 
+// testRegistryProjectionRBAC 写入侧投射面：豁免角色 / 未配置姿态 / RBAC 可写字段裁剪。
+func testRegistryProjectionRBAC(t *testing.T, s *Store) {
 	if err := s.SetExemptRoles([]string{"admin"}); err != nil {
 		t.Fatalf("SetExemptRoles: %v", err)
 	}

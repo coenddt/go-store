@@ -127,26 +127,9 @@ func (s *Store) EnsureTables(defn map[string]any) error {
 	return nil
 }
 
-// CreateTableStatements 生成主表 + 归档表的 CREATE TABLE 语句。
-func CreateTableStatements(defn map[string]any) ([]string, error) {
-	name, _ := defn["name"].(string)
-	if name == "" {
-		return nil, fmt.Errorf("schema 缺少 name")
-	}
-	collection, _ := defn["collection"].(string)
-	if collection == "" {
-		collection = name
-	}
-	timestamps := true
-	if v, ok := defn["timestamps"].(bool); ok {
-		timestamps = v
-	}
-
-	fields, _ := defn["fields"].(map[string]any)
-	if fields == nil {
-		fields = map[string]any{}
-	}
-
+// buildTableColumns 生成主表列定义段：内置 _id 主键 + 声明字段列 + timestamps/owner
+// 归属键（已声明则沿用声明列，不重复；归属键与 py implicit_columns 同序）。
+func buildTableColumns(defn map[string]any, fields map[string]any, timestamps bool) ([]string, error) {
 	// 列定义（按字段名排序保证输出确定）
 	names := make([]string, 0, len(fields))
 	for f := range fields {
@@ -200,6 +183,33 @@ func CreateTableStatements(defn map[string]any) ([]string, error) {
 			declared[col] = true
 			cols = append(cols, quoteIdentSQLite(col)+" TEXT")
 		}
+	}
+	return cols, nil
+}
+
+// CreateTableStatements 生成主表 + 归档表的 CREATE TABLE 语句。
+func CreateTableStatements(defn map[string]any) ([]string, error) {
+	name, _ := defn["name"].(string)
+	if name == "" {
+		return nil, fmt.Errorf("schema 缺少 name")
+	}
+	collection, _ := defn["collection"].(string)
+	if collection == "" {
+		collection = name
+	}
+	timestamps := true
+	if v, ok := defn["timestamps"].(bool); ok {
+		timestamps = v
+	}
+
+	fields, _ := defn["fields"].(map[string]any)
+	if fields == nil {
+		fields = map[string]any{}
+	}
+
+	cols, err := buildTableColumns(defn, fields, timestamps)
+	if err != nil {
+		return nil, err
 	}
 	cols = append(cols, `"__present" TEXT`)
 
