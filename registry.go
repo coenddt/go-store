@@ -222,22 +222,24 @@ func (s *Store) SetRequireContext(require bool) error {
 	return callFFIInto(rcoreRegistrySetRequireCtx(s.currentHandle(), flag), nil)
 }
 
-// RequireContext 返回「上下文强制」开关当前值（对齐 Node 宿主 requireContext()）。
-func (s *Store) RequireContext() (bool, error) {
-	var need bool
-	if err := callFFIInto(rcoreRegistryRequireCtx(s.currentHandle()), &need); err != nil {
+// queryBoolEndpoint 布尔查询端点共用形态：FFI 返回值回填 bool 并透传错误
+// （RequireContext / RbacEnabled 等 bool getter 共用，消 dupl 重复）。
+func (s *Store) queryBoolEndpoint(ptr unsafe.Pointer) (bool, error) {
+	var v bool
+	if err := callFFIInto(ptr, &v); err != nil {
 		return false, err
 	}
-	return need, nil
+	return v, nil
+}
+
+// RequireContext 返回「上下文强制」开关当前值（对齐 Node 宿主 requireContext()）。
+func (s *Store) RequireContext() (bool, error) {
+	return s.queryBoolEndpoint(rcoreRegistryRequireCtx(s.currentHandle()))
 }
 
 // RbacEnabled 返回 RBAC 策略是否已注入。
 func (s *Store) RbacEnabled() (bool, error) {
-	var enabled bool
-	if err := callFFIInto(rcoreRbacEnabled(s.currentHandle()), &enabled); err != nil {
-		return false, err
-	}
-	return enabled, nil
+	return s.queryBoolEndpoint(rcoreRbacEnabled(s.currentHandle()))
 }
 
 // RbacCan RBAC 动作判决：action ∈ {read, insert, update, remove}；
