@@ -2,6 +2,7 @@
 //
 // 铁律（对齐 rust-store/host/src/exec.rs 与 no-error-masking）：
 // translate 结果的 `unsupported` 非空时绝不执行残缺 SQL —— 显式报错，禁静默降级。
+
 package gostore
 
 import (
@@ -65,7 +66,7 @@ type execOutcome struct {
 
 // execTranslated 在给定连接上执行一组翻译后的语句。
 // 取数规则（对齐 host/exec.rs）：最后一条产出行的语句为主结果
-//（SELECT 带 rowShape 还原；写语句带 RETURNING 直取列）。
+// （SELECT 带 rowShape 还原；写语句带 RETURNING 直取列）。
 func (s *Store) execTranslated(ctx context.Context, conn *sql.Conn, t *translated) (*execOutcome, error) {
 	var docs []map[string]any
 	var changes int64
@@ -92,7 +93,7 @@ func (s *Store) execTranslated(ctx context.Context, conn *sql.Conn, t *translate
 				return nil, fmt.Errorf("SQL 执行失败: %w", err)
 			}
 			values, err := rowsToValues(rows)
-			rows.Close()
+			_ = rows.Close()
 			if err != nil {
 				return nil, err
 			}
@@ -242,6 +243,6 @@ func idArray(docs []map[string]any) []any {
 
 // 两阶段 / 关系谓词占位符（与 core PHASE1_IDS 及 core mutate/mod.rs 字面量对齐）
 const (
-	phase1IDsPlaceholder = "{{phase1.ids}}"
+	phase1IDsPlaceholder  = "{{phase1.ids}}"
 	relPredIDsPlaceholder = "__REL_PRED_IDS__"
 )

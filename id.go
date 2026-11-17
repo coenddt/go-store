@@ -1,6 +1,7 @@
 // id.go —— ID 生成（对齐 rust-store/host/src/id.rs 与 nodejs-store/src/crud/id.js）：
 // `prefix + 毫秒base36大写 + 8位随机base36`。core 无时钟无随机源（铁律），
 // now 与 new_id 一律由宿主供给。
+
 package gostore
 
 import (

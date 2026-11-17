@@ -14,7 +14,7 @@ func freshStore(t *testing.T) *Store {
 	if err != nil {
 		t.Fatalf("Open 失败: %v", err)
 	}
-	t.Cleanup(func() { s.Close() })
+	t.Cleanup(func() { _ = s.Close() })
 
 	userSchema := map[string]any{
 		"name":       "user",
@@ -119,7 +119,7 @@ func TestComputedColumns(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open 失败: %v", err)
 	}
-	defer s.Close()
+	defer func() { _ = s.Close() }()
 
 	itemSchema := map[string]any{
 		"name":       "item",
@@ -161,11 +161,11 @@ func TestComputedColumns(t *testing.T) {
 		t.Fatalf("建表失败: %v", err)
 	}
 
-	s.RegisterSyncCompute("goUpper", func(ctx *Context, doc map[string]any) (any, error) {
+	s.RegisterSyncCompute("goUpper", func(_ *Context, doc map[string]any) (any, error) {
 		v, _ := doc["status"].(string)
 		return v + "!", nil
 	})
-	s.RegisterCompute("goAud", func(ctx *Context, docs []map[string]any) error {
+	s.RegisterCompute("goAud", func(_ *Context, docs []map[string]any) error {
 		for _, d := range docs {
 			if amt, ok := d["amount"].(float64); ok {
 				d["amountAud"] = amt * 15000
@@ -354,7 +354,7 @@ func tableColumns(t *testing.T, s *Store, table string) []string {
 	if err != nil {
 		t.Fatalf("pragma_table_info(%s): %v", table, err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var out []string
 	for rows.Next() {
 		var name string
@@ -391,7 +391,7 @@ func TestDDLColumnNamesMatchExecution(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open 失败: %v", err)
 	}
-	t.Cleanup(func() { s.Close() })
+	t.Cleanup(func() { _ = s.Close() })
 
 	schema := map[string]any{
 		"name":       "orderItem",

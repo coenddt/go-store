@@ -1,4 +1,5 @@
 // ffi.go —— rust-store/core-ffi 的 purego 绑定与 FFI 信封解析。
+
 package gostore
 
 import (
@@ -17,34 +18,34 @@ import (
 var LibraryPath string
 
 var (
-	rcoreFree              func(uintptr)
-	rcoreSetComputeCB      func(fp, freeFP uintptr) int32
-	rcoreRegistryNew       func(requireContext int32) uint64
-	rcoreRegistryDrop      func(handle uint64)
-	rcoreRegistryRegister  func(handle uint64, defn unsafe.Pointer) unsafe.Pointer
-	rcoreRegistryList      func(handle uint64) unsafe.Pointer
-	rcorePlanQuery         func(handle uint64, gql, params, ctx unsafe.Pointer) unsafe.Pointer
-	rcorePlanQueryOne      func(handle uint64, gql, params, ctx unsafe.Pointer) unsafe.Pointer
-	rcorePlanQueryWithCnt  func(handle uint64, gql, params, ctx unsafe.Pointer) unsafe.Pointer
-	rcorePlanInsert        func(handle uint64, schema, ctx, data unsafe.Pointer, now int64, newID unsafe.Pointer) unsafe.Pointer
-	rcorePlanUpdate        func(handle uint64, schema, ctx, cond, data unsafe.Pointer, now int64, probe unsafe.Pointer) unsafe.Pointer
-	rcorePlanRemove        func(handle uint64, schema, ctx, cond, probe unsafe.Pointer) unsafe.Pointer
-	rcorePlanArchiveDocs   func(handle uint64, schema, docs unsafe.Pointer, now int64) unsafe.Pointer
-	rcoreTranslate         func(handle uint64, backend, cmd unsafe.Pointer) unsafe.Pointer
-	rcoreTranslateName     func(logical, backend unsafe.Pointer) unsafe.Pointer
-	rcoreFinalizePrepare   func(handle uint64, post, items, ctx unsafe.Pointer) unsafe.Pointer
-	rcoreFinalizeStrip     func(post, items unsafe.Pointer) unsafe.Pointer
-	rcoreRestoreSortOrder  func(items, ids, sort unsafe.Pointer) unsafe.Pointer
-	rcoreRestoreRowsJSON   func(rowShape, rows unsafe.Pointer) unsafe.Pointer
-	rcoreRegistrySetRbac   func(handle uint64, policy unsafe.Pointer) unsafe.Pointer
+	rcoreFree                          func(uintptr)
+	rcoreSetComputeCB                  func(fp, freeFP uintptr) int32
+	rcoreRegistryNew                   func(requireContext int32) uint64
+	rcoreRegistryDrop                  func(handle uint64)
+	rcoreRegistryRegister              func(handle uint64, defn unsafe.Pointer) unsafe.Pointer
+	rcoreRegistryList                  func(handle uint64) unsafe.Pointer
+	rcorePlanQuery                     func(handle uint64, gql, params, ctx unsafe.Pointer) unsafe.Pointer
+	rcorePlanQueryOne                  func(handle uint64, gql, params, ctx unsafe.Pointer) unsafe.Pointer
+	rcorePlanQueryWithCnt              func(handle uint64, gql, params, ctx unsafe.Pointer) unsafe.Pointer
+	rcorePlanInsert                    func(handle uint64, schema, ctx, data unsafe.Pointer, now int64, newID unsafe.Pointer) unsafe.Pointer
+	rcorePlanUpdate                    func(handle uint64, schema, ctx, cond, data unsafe.Pointer, now int64, probe unsafe.Pointer) unsafe.Pointer
+	rcorePlanRemove                    func(handle uint64, schema, ctx, cond, probe unsafe.Pointer) unsafe.Pointer
+	rcorePlanArchiveDocs               func(handle uint64, schema, docs unsafe.Pointer, now int64) unsafe.Pointer
+	rcoreTranslate                     func(handle uint64, backend, cmd unsafe.Pointer) unsafe.Pointer
+	rcoreTranslateName                 func(logical, backend unsafe.Pointer) unsafe.Pointer
+	rcoreFinalizePrepare               func(handle uint64, post, items, ctx unsafe.Pointer) unsafe.Pointer
+	rcoreFinalizeStrip                 func(post, items unsafe.Pointer) unsafe.Pointer
+	rcoreRestoreSortOrder              func(items, ids, sort unsafe.Pointer) unsafe.Pointer
+	rcoreRestoreRowsJSON               func(rowShape, rows unsafe.Pointer) unsafe.Pointer
+	rcoreRegistrySetRbac               func(handle uint64, policy unsafe.Pointer) unsafe.Pointer
 	rcoreRegistrySetExemptRoles        func(handle uint64, roles unsafe.Pointer) unsafe.Pointer
 	rcoreRegistrySetDenyWriteRoles     func(handle uint64, roles unsafe.Pointer) unsafe.Pointer
 	rcoreRegistrySetUnconfiguredPolicy func(handle uint64, policy unsafe.Pointer) unsafe.Pointer
-	rcoreRbacEnabled       func(handle uint64) unsafe.Pointer
-	rcoreRbacCan           func(handle uint64, model, action, ctx unsafe.Pointer) unsafe.Pointer
-	rcoreRbacReadable      func(handle uint64, model, ctx unsafe.Pointer) unsafe.Pointer
-	rcoreRbacWritable      func(handle uint64, model, ctx unsafe.Pointer) unsafe.Pointer
-	rcoreRbacRowCond       func(handle uint64, model, action, ctx unsafe.Pointer) unsafe.Pointer
+	rcoreRbacEnabled                   func(handle uint64) unsafe.Pointer
+	rcoreRbacCan                       func(handle uint64, model, action, ctx unsafe.Pointer) unsafe.Pointer
+	rcoreRbacReadable                  func(handle uint64, model, ctx unsafe.Pointer) unsafe.Pointer
+	rcoreRbacWritable                  func(handle uint64, model, ctx unsafe.Pointer) unsafe.Pointer
+	rcoreRbacRowCond                   func(handle uint64, model, action, ctx unsafe.Pointer) unsafe.Pointer
 )
 
 var initOnce sync.Once
@@ -229,6 +230,6 @@ func allocCBytes(s string) (unsafe.Pointer, error) {
 
 func globalFree(p uintptr) {
 	if p != 0 {
-		procGlobalFree.Call(p)
+		_, _, _ = procGlobalFree.Call(p)
 	}
 }

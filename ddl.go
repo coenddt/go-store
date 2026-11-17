@@ -12,6 +12,7 @@
 //
 // v0 范围诚实声明：覆盖标量列、时间戳与归属键；schema.indexes 索引 DDL、autoincrement 主键、
 // MySQL/PG 方言属后续阶段（与 rust-store/host v0 同策略，建表可由调用方脚本替代）。
+
 package gostore
 
 import (

@@ -6,6 +6,7 @@
 //   - insert：now/new_id 宿主供给 → plan_insert → 执行 → autoincrement 回读补 _id
 //   - update：探针重入（NotProbed → needsProbe → Found/NoResult 重入）
 //   - remove：探针 → 关系谓词 preCommand 取 ids → 归档 → 删除
+
 package gostore
 
 import (
@@ -51,7 +52,7 @@ func Open(dsn string) (*Store, error) {
 	// SQLite 单写者模型；modernc 驱动并发写会 SQLITE_BUSY，单连接 + 排队最稳
 	db.SetMaxOpenConns(1)
 	if err := db.Ping(); err != nil {
-		db.Close()
+		_ = db.Close()
 		return nil, fmt.Errorf("SQLite 连接失败: %w", err)
 	}
 	s := &Store{
@@ -65,7 +66,7 @@ func Open(dsn string) (*Store, error) {
 	}
 	s.rng.s = uint64(nowMS()) ^ 0x9E3779B97F4A7C15
 	if s.handle == 0 {
-		db.Close()
+		_ = db.Close()
 		return nil, fmt.Errorf("创建 core Registry 失败")
 	}
 	computeRegistries.Store(s.handle, s.computes)
@@ -280,7 +281,7 @@ func (s *Store) execCountScalar(ctx context.Context, cmd json.RawMessage) (float
 	if err != nil {
 		return 0, fmt.Errorf("获取连接失败: %w", err)
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 	var v any
 	if err := conn.QueryRowContext(ctx, stmt.Text, args...).Scan(&v); err != nil {
 		return 0, fmt.Errorf("count 执行失败: %w", err)
@@ -338,7 +339,7 @@ func (s *Store) executePlan(ctx context.Context, plan *queryPlan) ([]map[string]
 	if err != nil {
 		return nil, fmt.Errorf("获取连接失败: %w", err)
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 
 	t0, err := s.translateCommand(plan.Commands[0])
 	if err != nil {
@@ -395,7 +396,7 @@ func (s *Store) restoreSortOrder(items []map[string]any, ids []any, sort json.Ra
 // ① prepare：同步 fn 内联（走回调桥）+ 默认值 + 权限裁剪，返回待宿主执行的 asyncFn fnRef；
 // ② 宿主逐 fnRef 执行 Go 批量回调（原地改写 items）；
 // ③ strip：剥离依赖注入字段。
-func (s *Store) finalize(ctx context.Context, postprocess json.RawMessage, items []map[string]any, actx *Context) ([]map[string]any, error) {
+func (s *Store) finalize(_ context.Context, postprocess json.RawMessage, items []map[string]any, actx *Context) ([]map[string]any, error) {
 	if len(postprocess) == 0 || string(postprocess) == "null" {
 		return items, nil
 	}
@@ -470,7 +471,7 @@ func (s *Store) Insert(ctx context.Context, schema string, data map[string]any, 
 	if err != nil {
 		return nil, fmt.Errorf("获取连接失败: %w", err)
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 	t, err := s.translateCommand(plan.Command)
 	if err != nil {
 		return nil, err
@@ -552,7 +553,7 @@ func (s *Store) Update(ctx context.Context, schema string, condition, data map[s
 	if err != nil {
 		return nil, fmt.Errorf("获取连接失败: %w", err)
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 	t, err := s.translateCommand(command)
 	if err != nil {
 		return nil, err
@@ -612,7 +613,7 @@ func (s *Store) Remove(ctx context.Context, schema string, condition map[string]
 	if err != nil {
 		return nil, fmt.Errorf("获取连接失败: %w", err)
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 
 	// ② 关系谓词：preCommand（aggregate 取 _id）→ 替换 filter 中的 __REL_PRED_IDS__
 	if pre, ok := deleteCommand["preCommand"]; ok && pre != nil {
@@ -715,7 +716,7 @@ func (s *Store) runProbeRaw(ctx context.Context, probeCmd any) (map[string]any, 
 	if err != nil {
 		return nil, fmt.Errorf("获取连接失败: %w", err)
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 	t, err := s.translateCommand(b)
 	if err != nil {
 		return nil, err

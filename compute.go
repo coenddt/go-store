@@ -3,6 +3,7 @@
 // core 契约（core/src/computes/registry.rs）：schema 里以 `"fn": true` /
 // `"asyncFn": true`（fnRef 指定回调标识，缺省 key 名）声明，执行体由宿主实现
 // FnRegistry 后传入。本文件即 Go 侧执行体注册表 + C 回调 trampoline。
+
 package gostore
 
 import (
@@ -89,7 +90,7 @@ func freeTrampoline(p uintptr) uintptr {
 }
 
 // dispatchCompute 按句柄表路由到注册的 Go 执行体；未注册/参数不一致一律显式报错
-//（错误文本进入 `{"error":...}`，由 core 的 FnRegistry 桥转成查询失败）。
+// （错误文本进入 `{"error":...}`，由 core 的 FnRegistry 桥转成查询失败）。
 func dispatchCompute(fnRef string, kind uintptr, payload string) (string, error) {
 	var pl struct {
 		Handle uint64           `json:"handle"`
