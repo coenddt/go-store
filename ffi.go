@@ -20,39 +20,70 @@ import (
 var LibraryPath string
 
 var (
-	rcoreFree                          func(uintptr)
-	rcoreSetComputeCB                  func(fp, freeFP uintptr) int32
-	rcoreRegistryNew                   func(requireContext int32) uint64
-	rcoreRegistryDrop                  func(handle uint64)
-	rcoreRegistryRegister              func(handle uint64, defn unsafe.Pointer) unsafe.Pointer
-	rcoreRegistryList                  func(handle uint64) unsafe.Pointer
-	rcoreRegistryUnregister            func(handle uint64, name unsafe.Pointer) unsafe.Pointer
-	rcoreRegistrySetRequireCtx         func(handle uint64, require int32) unsafe.Pointer
-	rcoreRegistryRequireCtx            func(handle uint64) unsafe.Pointer
-	rcoreRegistryDefinition            func(handle uint64, name unsafe.Pointer) unsafe.Pointer
-	rcoreApplyWriteComputes            func(handle uint64, schema, doc unsafe.Pointer) unsafe.Pointer
-	rcorePlanQuery                     func(handle uint64, gql, params, ctx unsafe.Pointer) unsafe.Pointer
-	rcorePlanQueryOne                  func(handle uint64, gql, params, ctx unsafe.Pointer) unsafe.Pointer
-	rcorePlanQueryWithCnt              func(handle uint64, gql, params, ctx unsafe.Pointer) unsafe.Pointer
-	rcorePlanInsert                    func(handle uint64, schema, ctx, data unsafe.Pointer, now int64, newID unsafe.Pointer) unsafe.Pointer
-	rcorePlanUpdate                    func(handle uint64, schema, ctx, cond, data unsafe.Pointer, now int64, probe unsafe.Pointer) unsafe.Pointer
-	rcorePlanRemove                    func(handle uint64, schema, ctx, cond, probe unsafe.Pointer) unsafe.Pointer
-	rcorePlanArchiveDocs               func(handle uint64, schema, docs unsafe.Pointer, now int64) unsafe.Pointer
-	rcoreTranslate                     func(handle uint64, backend, cmd unsafe.Pointer) unsafe.Pointer
-	rcoreTranslateName                 func(logical, backend unsafe.Pointer) unsafe.Pointer
-	rcoreFinalizePrepare               func(handle uint64, post, items, ctx unsafe.Pointer) unsafe.Pointer
-	rcoreFinalizeStrip                 func(post, items unsafe.Pointer) unsafe.Pointer
-	rcoreRestoreSortOrder              func(items, ids, sort unsafe.Pointer) unsafe.Pointer
-	rcoreRestoreRowsJSON               func(rowShape, rows unsafe.Pointer) unsafe.Pointer
-	rcoreRegistrySetRbac               func(handle uint64, policy unsafe.Pointer) unsafe.Pointer
-	rcoreRegistrySetExemptRoles        func(handle uint64, roles unsafe.Pointer) unsafe.Pointer
-	rcoreRegistrySetDenyWriteRoles     func(handle uint64, roles unsafe.Pointer) unsafe.Pointer
-	rcoreRegistrySetUnconfiguredPolicy func(handle uint64, policy unsafe.Pointer) unsafe.Pointer
-	rcoreRbacEnabled                   func(handle uint64) unsafe.Pointer
-	rcoreRbacCan                       func(handle uint64, model, action, ctx unsafe.Pointer) unsafe.Pointer
-	rcoreRbacReadable                  func(handle uint64, model, ctx unsafe.Pointer) unsafe.Pointer
-	rcoreRbacWritable                  func(handle uint64, model, ctx unsafe.Pointer) unsafe.Pointer
-	rcoreRbacRowCond                   func(handle uint64, model, action, ctx unsafe.Pointer) unsafe.Pointer
+	rcoreFree                                func(uintptr)
+	rcoreSetComputeCB                        func(fp, freeFP uintptr) int32
+	rcoreRegistryNew                         func(requireContext int32) uint64
+	rcoreRegistryWithPolicy                  func(handle uint64, overrides unsafe.Pointer) unsafe.Pointer
+	rcoreRegistryDrop                        func(handle uint64)
+	rcoreExpandScheduleTriggers              func(handle uint64, ctx unsafe.Pointer) unsafe.Pointer
+	rcoreLocalEval                           func(collections, command unsafe.Pointer) unsafe.Pointer
+	rcoreRegistryRegister                    func(handle uint64, defn unsafe.Pointer) unsafe.Pointer
+	rcoreRegistryRegisterLocated             func(handle uint64, defn, location unsafe.Pointer) unsafe.Pointer
+	rcoreRegistryRegisterLocatedWithCtx      func(handle uint64, defn, location, ctx unsafe.Pointer) unsafe.Pointer
+	rcoreRegistryRegisterBatchLocated        func(handle uint64, items unsafe.Pointer) unsafe.Pointer
+	rcoreRegistryRegisterBatchLocatedWithCtx func(handle uint64, items, ctx unsafe.Pointer) unsafe.Pointer
+	rcoreRegistrySetMetaPolicy               func(handle uint64, closed int32, roles unsafe.Pointer) unsafe.Pointer
+	rcoreVectorCapability                    func(backend unsafe.Pointer, nativeReady, atlasIndex int32) unsafe.Pointer
+	rcoreRegistryList                        func(handle uint64) unsafe.Pointer
+	rcoreRegistryUnregister                  func(handle uint64, name unsafe.Pointer) unsafe.Pointer
+	rcoreRegistrySetRequireCtx               func(handle uint64, require int32) unsafe.Pointer
+	rcoreRegistryRequireCtx                  func(handle uint64) unsafe.Pointer
+	rcoreRegistryDefinition                  func(handle uint64, name unsafe.Pointer) unsafe.Pointer
+	rcoreApplyWriteComputes                  func(handle uint64, schema, doc unsafe.Pointer) unsafe.Pointer
+	rcorePlanQuery                           func(handle uint64, gql, params, ctx unsafe.Pointer) unsafe.Pointer
+	rcorePlanQueryOne                        func(handle uint64, gql, params, ctx unsafe.Pointer) unsafe.Pointer
+	rcorePlanQueryWithCnt                    func(handle uint64, gql, params, ctx unsafe.Pointer) unsafe.Pointer
+	rcorePlanFederated                       func(handle uint64, gql, params, ctx, dsConfig unsafe.Pointer) unsafe.Pointer
+	rcoreMergeFederated                      func(plan, results unsafe.Pointer) unsafe.Pointer
+	rcoreRawStmtCompile                      func(backend, sql, params, isWrite unsafe.Pointer) unsafe.Pointer
+	rcoreApplyRouteOverride                  func(handle uint64, plan, route unsafe.Pointer) unsafe.Pointer
+	rcoreRegistrySetProfile                  func(handle uint64, profile unsafe.Pointer) unsafe.Pointer
+	rcoreRegistryGetProfile                  func(handle uint64) unsafe.Pointer
+	rcoreBuildPipeline                       func(handle uint64, gql, params, ctx unsafe.Pointer) unsafe.Pointer
+	rcorePlanInsert                          func(handle uint64, schema, ctx, data unsafe.Pointer, now int64, newID unsafe.Pointer) unsafe.Pointer
+	rcorePlanUpdate                          func(handle uint64, schema, ctx, cond, data unsafe.Pointer, now int64, probe unsafe.Pointer) unsafe.Pointer
+	rcorePlanRemove                          func(handle uint64, schema, ctx, cond, probe unsafe.Pointer) unsafe.Pointer
+	rcorePlanInsertMany                      func(handle uint64, schema, ctx, docs unsafe.Pointer, now int64, ids unsafe.Pointer) unsafe.Pointer
+	rcorePlanUpdateMany                      func(handle uint64, schema, ctx, cond, data unsafe.Pointer, now int64) unsafe.Pointer
+	rcorePlanMutation                        func(handle uint64, schema, ctx, data unsafe.Pointer, now int64, ids unsafe.Pointer) unsafe.Pointer
+	rcorePlanUpsert                          func(handle uint64, schema, ctx, cond, data, options unsafe.Pointer, now int64, newID unsafe.Pointer) unsafe.Pointer
+	rcorePlanClaim                           func(handle uint64, schema, ctx, filter, update, sort unsafe.Pointer, limit, now int64) unsafe.Pointer
+	rcorePlanCompareAndSet                   func(handle uint64, schema, ctx, filter, update unsafe.Pointer, now int64) unsafe.Pointer
+	rcoreSchemaFromRows                      func(rows unsafe.Pointer) unsafe.Pointer
+	rcoreMergeSchema                         func(base, overlay unsafe.Pointer) unsafe.Pointer
+	rcorePlanCount                           func(handle uint64, schema, ctx, filter unsafe.Pointer) unsafe.Pointer
+	rcorePlanExists                          func(handle uint64, schema, ctx, cond unsafe.Pointer) unsafe.Pointer
+	rcorePlanArchiveDocs                     func(handle uint64, schema, docs unsafe.Pointer, now int64) unsafe.Pointer
+	rcoreTranslate                           func(handle uint64, backend, cmd unsafe.Pointer) unsafe.Pointer
+	rcoreTranslateName                       func(logical, backend unsafe.Pointer) unsafe.Pointer
+	rcoreFinalizePrepare                     func(handle uint64, post, items, ctx unsafe.Pointer) unsafe.Pointer
+	rcoreFinalizeStrip                       func(post, items unsafe.Pointer) unsafe.Pointer
+	rcoreRestoreSortOrder                    func(items, ids, sort unsafe.Pointer) unsafe.Pointer
+	rcoreRestoreRowsJSON                     func(rowShape, rows unsafe.Pointer) unsafe.Pointer
+	rcoreResourceContentPath                 func(sha1 unsafe.Pointer) unsafe.Pointer
+	rcoreResourceIsExternalURL               func(reference unsafe.Pointer) unsafe.Pointer
+	rcoreResourceComposeURL                  func(reference, cfg unsafe.Pointer) unsafe.Pointer
+	rcoreRegistrySetRbac                     func(handle uint64, policy unsafe.Pointer) unsafe.Pointer
+	rcoreRegistrySetExemptRoles              func(handle uint64, roles unsafe.Pointer) unsafe.Pointer
+	rcoreRegistrySetDenyWriteRoles           func(handle uint64, roles unsafe.Pointer) unsafe.Pointer
+	rcoreRegistrySetUnconfiguredPolicy       func(handle uint64, policy unsafe.Pointer) unsafe.Pointer
+	rcoreRbacEnabled                         func(handle uint64) unsafe.Pointer
+	rcoreRbacCan                             func(handle uint64, model, action, ctx unsafe.Pointer) unsafe.Pointer
+	rcoreRbacReadable                        func(handle uint64, model, ctx unsafe.Pointer) unsafe.Pointer
+	rcoreRbacWritable                        func(handle uint64, model, ctx unsafe.Pointer) unsafe.Pointer
+	rcoreRbacReadableRels                    func(handle uint64, model, ctx unsafe.Pointer) unsafe.Pointer
+	rcoreRbacReadableComputes                func(handle uint64, model, ctx unsafe.Pointer) unsafe.Pointer
+	rcoreRbacRowCond                         func(handle uint64, model, action, ctx unsafe.Pointer) unsafe.Pointer
 )
 
 var initOnce sync.Once
@@ -81,8 +112,17 @@ func load() error {
 		bind(&rcoreFree, "rcore_free")
 		bind(&rcoreSetComputeCB, "rcore_set_compute_callback")
 		bind(&rcoreRegistryNew, "rcore_registry_new")
+		bind(&rcoreRegistryWithPolicy, "rcore_registry_with_policy")
 		bind(&rcoreRegistryDrop, "rcore_registry_drop")
+		bind(&rcoreExpandScheduleTriggers, "rcore_expand_schedule_triggers")
+		bind(&rcoreLocalEval, "rcore_local_eval")
 		bind(&rcoreRegistryRegister, "rcore_registry_register")
+		bind(&rcoreRegistryRegisterLocated, "rcore_registry_register_located")
+		bind(&rcoreRegistryRegisterLocatedWithCtx, "rcore_registry_register_located_with_ctx")
+		bind(&rcoreRegistryRegisterBatchLocated, "rcore_registry_register_batch_located")
+		bind(&rcoreRegistryRegisterBatchLocatedWithCtx, "rcore_registry_register_batch_located_with_ctx")
+		bind(&rcoreRegistrySetMetaPolicy, "rcore_registry_set_meta_policy")
+		bind(&rcoreVectorCapability, "rcore_vector_capability")
 		bind(&rcoreRegistryList, "rcore_registry_list")
 		bind(&rcoreRegistryUnregister, "rcore_registry_unregister")
 		bind(&rcoreRegistrySetRequireCtx, "rcore_registry_set_require_context")
@@ -92,9 +132,26 @@ func load() error {
 		bind(&rcorePlanQuery, "rcore_plan_query")
 		bind(&rcorePlanQueryOne, "rcore_plan_query_one")
 		bind(&rcorePlanQueryWithCnt, "rcore_plan_query_with_count")
+		bind(&rcorePlanFederated, "rcore_plan_federated")
+		bind(&rcoreMergeFederated, "rcore_merge_federated")
+		bind(&rcoreRawStmtCompile, "rcore_raw_stmt_compile")
+		bind(&rcoreApplyRouteOverride, "rcore_apply_route_override")
+		bind(&rcoreRegistrySetProfile, "rcore_registry_set_profile")
+		bind(&rcoreRegistryGetProfile, "rcore_registry_get_profile")
+		bind(&rcoreBuildPipeline, "rcore_build_pipeline")
 		bind(&rcorePlanInsert, "rcore_plan_insert")
 		bind(&rcorePlanUpdate, "rcore_plan_update")
 		bind(&rcorePlanRemove, "rcore_plan_remove")
+		bind(&rcorePlanInsertMany, "rcore_plan_insert_many")
+		bind(&rcorePlanUpdateMany, "rcore_plan_update_many")
+		bind(&rcorePlanMutation, "rcore_plan_mutation")
+		bind(&rcorePlanUpsert, "rcore_plan_upsert")
+		bind(&rcorePlanClaim, "rcore_plan_claim")
+		bind(&rcorePlanCompareAndSet, "rcore_plan_compare_and_set")
+		bind(&rcoreSchemaFromRows, "rcore_schema_from_rows")
+		bind(&rcoreMergeSchema, "rcore_merge_schema")
+		bind(&rcorePlanCount, "rcore_plan_count")
+		bind(&rcorePlanExists, "rcore_plan_exists")
 		bind(&rcorePlanArchiveDocs, "rcore_plan_archive_docs")
 		bind(&rcoreTranslate, "rcore_translate")
 		bind(&rcoreTranslateName, "rcore_translate_name")
@@ -102,6 +159,9 @@ func load() error {
 		bind(&rcoreFinalizeStrip, "rcore_finalize_strip")
 		bind(&rcoreRestoreSortOrder, "rcore_restore_sort_order")
 		bind(&rcoreRestoreRowsJSON, "rcore_restore_rows_json")
+		bind(&rcoreResourceContentPath, "rcore_resource_content_path")
+		bind(&rcoreResourceIsExternalURL, "rcore_resource_is_external_url")
+		bind(&rcoreResourceComposeURL, "rcore_resource_compose_url")
 		bind(&rcoreRegistrySetRbac, "rcore_registry_set_rbac")
 		bind(&rcoreRegistrySetExemptRoles, "rcore_registry_set_exempt_roles")
 		bind(&rcoreRegistrySetDenyWriteRoles, "rcore_registry_set_deny_write_roles")
@@ -110,6 +170,8 @@ func load() error {
 		bind(&rcoreRbacCan, "rcore_rbac_can")
 		bind(&rcoreRbacReadable, "rcore_rbac_readable_fields")
 		bind(&rcoreRbacWritable, "rcore_rbac_writable_fields")
+		bind(&rcoreRbacReadableRels, "rcore_rbac_readable_relations")
+		bind(&rcoreRbacReadableComputes, "rcore_rbac_readable_computes")
 		bind(&rcoreRbacRowCond, "rcore_rbac_row_condition")
 		if initErr != nil {
 			return

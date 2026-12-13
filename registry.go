@@ -6,7 +6,7 @@ package gostore
 import (
 	"encoding/json"
 	"fmt"
-	"sort"
+	"strings"
 	"unsafe"
 )
 
@@ -14,32 +14,82 @@ import (
 // core 侧自动派生 `<Name>Deleted` 归档表）。应先注册全部 schema 再发起查询。
 // idPrefix 同步缓存到宿主侧（insert 时 generate_id 用，对齐 host 的 reg.get(...).id_prefix）。
 func (s *Store) Register(defn map[string]any) error {
-	defnP, err := cArgFor(defn)
+	return s.RegisterContext(defn, nil)
+}
+
+// RegisterContext carries the actor through core's meta-policy gate. Nil actx
+// means no context; trusted internal bootstrap must pass Internal:true.
+func (s *Store) RegisterContext(defn map[string]any, actx *Context) error {
+	defnP, err := cArgFor(coreRegistrationDefn(defn))
 	if err != nil {
 		return err
 	}
 	defer freeCArg(defnP) // 入参缓冲由宿主释放（Rust 侧裸读，不接管）
-	ret := rcoreRegistryRegister(s.currentHandle(), defnP)
+	locationP, err := cArgFor(registrationLocation(defn))
+	if err != nil {
+		return err
+	}
+	defer freeCArg(locationP)
+	ctxP, err := cArgFor(actx)
+	if err != nil {
+		return err
+	}
+	defer freeCArg(ctxP)
+	ret := rcoreRegistryRegisterLocatedWithCtx(s.currentHandle(), defnP, locationP, ctxP)
 	if err := callFFIInto(ret, nil); err != nil {
 		return err
 	}
-	name, _ := defn["name"].(string)
-	prefix, _ := defn["idPrefix"].(string)
-	if name != "" {
-		keys := []string{}
-		def := map[string]any{}
-		if fm, ok := defn["fields"].(map[string]any); ok {
-			for k, v := range fm {
-				keys = append(keys, k)
-				def[k] = v
-			}
+	s.cacheDefinitionTree(defn)
+	return nil
+}
+
+// RegisterItem is one atomic RegisterBatch entry. Location overrides fields
+// embedded in Defn when non-nil.
+type RegisterItem struct {
+	Defn     map[string]any `json:"defn"`
+	Location map[string]any `json:"location,omitempty"`
+}
+
+// RegisterBatch atomically registers all definitions in core. Host caches are
+// updated only after the whole batch succeeds.
+func (s *Store) RegisterBatch(items []RegisterItem) error {
+	return s.RegisterBatchContext(items, nil)
+}
+
+// RegisterBatchContext is RegisterBatch with the actor used by meta policy.
+func (s *Store) RegisterBatchContext(items []RegisterItem, actx *Context) error {
+	if len(items) == 0 {
+		return nil
+	}
+	payload := make([]map[string]any, 0, len(items))
+	for _, item := range items {
+		if item.Defn == nil {
+			return fmt.Errorf("RegisterBatch item 缺少 defn")
 		}
-		sort.Strings(keys)
-		s.mu.Lock()
-		s.prefixes[name] = prefix
-		s.fields[name] = keys
-		s.fieldsDef[name] = def
-		s.mu.Unlock()
+		location := item.Location
+		if location == nil {
+			location = registrationLocation(item.Defn)
+		}
+		payload = append(payload, map[string]any{"defn": coreRegistrationDefn(item.Defn), "location": location})
+	}
+	arg, err := cArgFor(payload)
+	if err != nil {
+		return err
+	}
+	defer freeCArg(arg)
+	ctxP, err := cArgFor(actx)
+	if err != nil {
+		return err
+	}
+	defer freeCArg(ctxP)
+	if err := callFFIInto(rcoreRegistryRegisterBatchLocatedWithCtx(s.currentHandle(), arg, ctxP), nil); err != nil {
+		return err
+	}
+	for _, item := range items {
+		if replica, _ := item.Defn["replica"].(bool); replica {
+			continue // Node registerBatch: replica link definitions are not host-mirrored
+		}
+		s.cacheDefinitionTree(item.Defn)
 	}
 	return nil
 }
@@ -100,12 +150,76 @@ func (s *Store) SchemaDefinition(name string) (map[string]any, error) {
 	return defn, nil
 }
 
+// ExpandScheduleTriggers returns core-expanded schedule step declarations.
+func (s *Store) ExpandScheduleTriggers(actx *Context) ([]map[string]any, error) {
+	ctxP, err := cArgFor(actx)
+	if err != nil {
+		return nil, err
+	}
+	defer freeCArg(ctxP)
+	var entries []map[string]any
+	if err := callFFIInto(rcoreExpandScheduleTriggers(s.currentHandle(), ctxP), &entries); err != nil {
+		return nil, err
+	}
+	return entries, nil
+}
+
+// LocalEval evaluates an aggregate against an in-memory collection snapshot.
+// It is stateless and does not require a registry handle.
+func LocalEval(collections map[string]any, command map[string]any) (map[string]any, error) {
+	if err := load(); err != nil {
+		return nil, err
+	}
+	collectionsP, err := cArgFor(collections)
+	if err != nil {
+		return nil, err
+	}
+	defer freeCArg(collectionsP)
+	commandP, err := cArgFor(command)
+	if err != nil {
+		return nil, err
+	}
+	defer freeCArg(commandP)
+	var out map[string]any
+	if err := callFFIInto(rcoreLocalEval(collectionsP, commandP), &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // ListSchemas 返回已注册 schema 名。
 func (s *Store) ListSchemas() ([]string, error) {
 	ret := rcoreRegistryList(s.currentHandle())
-	var names []string
-	err := callFFIInto(ret, &names)
-	return names, err
+	var raw []string
+	if err := callFFIInto(ret, &raw); err != nil {
+		return nil, err
+	}
+	seen := map[string]bool{}
+	names := make([]string, 0, len(raw))
+	duplicates := []string{}
+	for _, name := range raw {
+		if seen[name] {
+			duplicates = append(duplicates, name)
+			continue
+		}
+		seen[name] = true
+		names = append(names, name)
+	}
+	if len(duplicates) > 0 {
+		signature := strings.Join(raw, "\x00")
+		s.mu.Lock()
+		first := !s.duplicateSchemasSeen[signature]
+		s.duplicateSchemasSeen[signature] = true
+		s.mu.Unlock()
+		if first {
+			s.emitDDL(DDLEvent{
+				Type: "schema_duplicate_name", Code: "schemaDuplicateName", Layer: "host",
+				Message: fmt.Sprintf("schema 注册表存在重复名（多 %d 条），已顺序去重", len(duplicates)),
+				Hint:    "上游注册逻辑失守；核查重复 Register/RegisterBatch 或 core.order 未去重",
+			})
+		}
+	}
+	return names, nil
 }
 
 // Unregister 注销 schema（判决唯一在 core：未知 name 幂等成功——回滚/补偿清单可
@@ -116,7 +230,11 @@ func (s *Store) Unregister(name string) error {
 		return err
 	}
 	defer freeCArg(p)
-	return callFFIInto(rcoreRegistryUnregister(s.currentHandle(), p), nil)
+	if err := callFFIInto(rcoreRegistryUnregister(s.currentHandle(), p), nil); err != nil {
+		return err
+	}
+	s.forgetSchemaTree(name)
+	return nil
 }
 
 // RegisterCompute 注册批量 asyncFn 计算列执行体（推荐形态：一次 FFI 往返处理一批）。
@@ -132,9 +250,8 @@ func (s *Store) RegisterSyncCompute(fnRef string, fn SyncComputeFunc) {
 }
 
 // ApplyWriteComputes 写路径结果回喂（仅同步计算列，不补默认值）：对
-// returnDocument: AFTER 取回的完整落库文档叠加 fn 计算列。
-// 与 Rust host 同规：本通道 fn_registry 传 None，schema 声明 fn: true 时
-// core 显式报错、不静默跳过（D1：默认值只在 insert 物化一次）。
+// returnDocument: AFTER 取回的完整落库文档叠加 fn 计算列。Go callback bridge
+// 执行已注册实现；未注册 fnRef 由 core 显式报错，不静默跳过。
 func (s *Store) ApplyWriteComputes(schemaName string, doc map[string]any) (map[string]any, error) {
 	sp, err := rawCFor(schemaName)
 	if err != nil {
@@ -166,14 +283,6 @@ func getFromTable[T any](t *computeTable, m map[string]T, fnRef string) (T, bool
 	defer t.mu.RUnlock()
 	f, ok := m[fnRef]
 	return f, ok
-}
-
-// idPrefix 从已注册 schema 取 idPrefix（缺省 ""，与 core registry 语义一致）。
-// v0：宿主在 register 时同步保存（见 Register），此处读缓存。
-func (s *Store) idPrefix(schema string) string {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.prefixes[schema]
 }
 
 // ── RBAC 动态策略（判决唯一在 core；本层零判决，仅透传配置与查询面） ──
@@ -234,7 +343,16 @@ func (s *Store) queryBoolEndpoint(ptr unsafe.Pointer) (bool, error) {
 
 // RequireContext 返回「上下文强制」开关当前值（对齐 Node 宿主 requireContext()）。
 func (s *Store) RequireContext() (bool, error) {
-	return s.queryBoolEndpoint(rcoreRegistryRequireCtx(s.currentHandle()))
+	if s == nil {
+		return false, fmt.Errorf("gostore.RequireContext: nil Store")
+	}
+	s.mu.RLock()
+	handle := s.handle
+	s.mu.RUnlock()
+	if handle == 0 {
+		return false, fmt.Errorf("gostore.RequireContext: Store 未打开或已关闭")
+	}
+	return s.queryBoolEndpoint(rcoreRegistryRequireCtx(handle))
 }
 
 // RbacEnabled 返回 RBAC 策略是否已注入。
@@ -292,6 +410,16 @@ func (s *Store) RbacReadableFields(model string, actx *Context) ([]string, error
 // RbacWritableFields RBAC 叠加后的可写字段集（静态 ∩ writeFields；null ctx → nil 不裁剪）。
 func (s *Store) RbacWritableFields(model string, actx *Context) ([]string, error) {
 	return s.rbacFieldSet(rcoreRbacWritable, model, actx)
+}
+
+// RbacReadableRelations 返回角色可读关系集；nil 表示不裁剪。
+func (s *Store) RbacReadableRelations(model string, actx *Context) ([]string, error) {
+	return s.rbacFieldSet(rcoreRbacReadableRels, model, actx)
+}
+
+// RbacReadableComputes 返回角色可读计算列集；nil 表示不裁剪。
+func (s *Store) RbacReadableComputes(model string, actx *Context) ([]string, error) {
+	return s.rbacFieldSet(rcoreRbacReadableComputes, model, actx)
 }
 
 func (s *Store) rbacFields(fn func(uint64, unsafe.Pointer, unsafe.Pointer) unsafe.Pointer, model string, actx *Context, out *[]string) error {

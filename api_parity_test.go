@@ -15,7 +15,6 @@ import (
 func TestUnregisterIdempotent(t *testing.T) {
 	s := freshStore(t)
 	ctx := context.Background()
-
 	if err := s.Unregister("user"); err != nil {
 		t.Fatalf("注销已注册 schema 失败: %v", err)
 	}
@@ -25,6 +24,15 @@ func TestUnregisterIdempotent(t *testing.T) {
 	}
 	if err := s.Unregister("ghost"); err != nil {
 		t.Fatalf("注销未知 schema 应幂等成功: %v", err)
+	}
+	if s.idPrefix("user") != "" || s.SchemaFieldsKeys("user") != nil || s.SchemaFields("user") != nil {
+		t.Fatal("注销成功后 user 宿主镜像必须清除")
+	}
+	if _, ok := s.definitions["user"]; ok {
+		t.Fatal("注销成功后 definitions 不得保留 user")
+	}
+	if _, ok := s.definitions["userDeleted"]; ok {
+		t.Fatal("注销成功后派生归档镜像必须清除")
 	}
 
 	names, err := s.ListSchemas()

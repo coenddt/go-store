@@ -31,7 +31,11 @@ type translated struct {
 // translateCommand 翻译一条 Mongo 风格命令；unsupported 非空 → 显式报错。
 // 出参用 UseNumber 解析：params 保持 json.Number（int64 无精度损失，bindParams 负责转换）。
 func (s *Store) translateCommand(cmd json.RawMessage) (*translated, error) {
-	backendP, err := rawCFor(s.backend) // 裸字符串通道（Backend::parse 原文解析）
+	return s.translateCommandFor(s.backend, cmd)
+}
+
+func (s *Store) translateCommandFor(backendName string, cmd json.RawMessage) (*translated, error) {
+	backendP, err := rawCFor(backendName) // 裸字符串通道（Backend::parse 原文解析）
 	if err != nil {
 		return nil, err
 	}
@@ -65,14 +69,16 @@ func (s *Store) translateCommand(cmd json.RawMessage) (*translated, error) {
 
 // execOutcome：docs = 还原后的文档数组；changes = 写语句累计影响行数
 type execOutcome struct {
-	Docs    []map[string]any
-	Changes int64
+	Docs       []map[string]any
+	Changes    int64
+	Matched    int64 // zero is ambiguous; CAS uses HasMatched for 0-row results.
+	HasMatched bool
 }
 
 // execTranslated 在给定连接上执行一组翻译后的语句。
 // 取数规则（对齐 host/exec.rs）：最后一条产出行的语句为主结果
 // （SELECT 带 rowShape 还原；写语句带 RETURNING 直取列）。
-func (s *Store) execTranslated(ctx context.Context, conn *sql.Conn, t *translated) (*execOutcome, error) {
+func (s *Store) execTranslated(ctx context.Context, conn sqlExecutor, t *translated) (*execOutcome, error) {
 	var docs []map[string]any
 	var changes int64
 
@@ -102,19 +108,31 @@ func (s *Store) execTranslated(ctx context.Context, conn *sql.Conn, t *translate
 			if err != nil {
 				return nil, err
 			}
-			if hasRowShape {
+			if hasRowShape && !emptyRowShape(stmt.RowShape) {
 				restored, err := s.restoreRows(stmt.RowShape, values)
 				if err != nil {
 					return nil, err
 				}
 				docs = restored
 			} else {
+				// Aggregate scalar statements such as COUNT(*) deliberately have
+				// an empty rowShape; their column names are the result contract.
 				docs = values
 			}
 			changes += int64(len(docs))
 		}
 	}
 	return &execOutcome{Docs: docs, Changes: changes}, nil
+}
+
+func emptyRowShape(raw json.RawMessage) bool {
+	var shape struct {
+		Columns []any `json:"columns"`
+	}
+	if err := json.Unmarshal(raw, &shape); err != nil {
+		return false
+	}
+	return len(shape.Columns) == 0
 }
 
 // restoreRows 调 core 的 restore_rows_json 把扁平行还原为嵌套文档。

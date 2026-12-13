@@ -25,13 +25,35 @@ type Store struct {
 	db      *sql.DB
 	backend string // core 方言标识（Open 固定 "sqlite"；OpenWithDB 可注入 mysql / postgres）
 
-	mu        sync.RWMutex
-	prefixes  map[string]string         // schema 名 → idPrefix（register 时缓存，供 generate_id）
-	fields    map[string][]string       // schema 名 → fields 键列表（register 时缓存，供 REST 投影）
-	fieldsDef map[string]map[string]any // schema 名 → fields 定义树（register 时缓存，供适配层生成白名单）
+	mu          sync.RWMutex
+	prefixes    map[string]string         // schema 名 → idPrefix（register 时缓存，供 generate_id）
+	fields      map[string][]string       // schema 名 → fields 键列表（register 时缓存，供 REST 投影）
+	fieldsDef   map[string]map[string]any // schema 名 → fields 定义树（register 时缓存，供适配层生成白名单）
+	definitions map[string]map[string]any // schema 名 → 原始定义（mutation 关系 ID 池）
+	sources     map[string]CommandSource  // 非 SQL 数据源（按命令 source 路由）
 
 	rng      xorshift
 	computes *computeTable
+
+	secure               bool
+	allowNativeAggregate bool
+	duplicateSchemasSeen map[string]bool
+
+	// FeedbackSink optionally receives every structured host/core event. It
+	// must not block for long; persistence adapters queue asynchronously.
+	FeedbackSink func(context.Context, map[string]any)
+
+	// ProfileFeedback receives text2query/profile guard rejections. It is
+	// copied into derived policy views and must be safe for concurrent use.
+	ProfileFeedback     func(ProfileEvent)
+	TransactionFeedback func(TransactionEvent)
+	IndexFeedback       func(IndexEvent)
+	CapabilityFeedback  func(CapabilityEvent)
+	DDLFeedback         func(DDLEvent)
+	MutationFeedback    func(context.Context, map[string]any)
+	FederationFeedback  func(context.Context, map[string]any)
+	IntrospectFunc      func(ctx context.Context, database, schema string) (*IntrospectRows, error)
+	TriggerRunner       TriggerRunner
 }
 
 // Open 连接一个 SQLite 数据库。dsn 支持 rust 风格（`sqlite://path.db`、
@@ -60,17 +82,21 @@ func Open(dsn string) (*Store, error) {
 // newStore Open / OpenWithDB 的公共构造段（Registry 句柄 + 宿主缓存 + 计算列表）。
 func newStore(backend string, db *sql.DB) (*Store, error) {
 	s := &Store{
-		handle:    rcoreRegistryNew(0),
-		db:        db,
-		backend:   backend,
-		prefixes:  map[string]string{},
-		fields:    map[string][]string{},
-		fieldsDef: map[string]map[string]any{},
-		computes:  &computeTable{async: map[string]AsyncComputeFunc{}, syncF: map[string]SyncComputeFunc{}},
+		handle:               rcoreRegistryNew(0),
+		db:                   db,
+		backend:              backend,
+		prefixes:             map[string]string{},
+		fields:               map[string][]string{},
+		fieldsDef:            map[string]map[string]any{},
+		definitions:          map[string]map[string]any{},
+		duplicateSchemasSeen: map[string]bool{},
+		computes:             &computeTable{async: map[string]AsyncComputeFunc{}, syncF: map[string]SyncComputeFunc{}},
 	}
 	s.rng.s = uint64(nowMS()) ^ 0x9E3779B97F4A7C15 // #nosec G115 —— UnixMilli 恒为非负毫秒值，int64→uint64 无损
 	if s.handle == 0 {
-		_ = db.Close()
+		if db != nil {
+			_ = db.Close()
+		}
 		return nil, fmt.Errorf("创建 core Registry 失败")
 	}
 	computeRegistries.Store(s.currentHandle(), s.computes)
@@ -103,8 +129,8 @@ func OpenWithDB(backend string, db *sql.DB) (*Store, error) {
 	if backend == "" {
 		return nil, fmt.Errorf("backend 不能为空（sqlite / mysql / postgres）")
 	}
-	if db == nil {
-		return nil, fmt.Errorf("db 不能为 nil")
+	if db == nil && backend != "mongodb" {
+		return nil, fmt.Errorf("db 不能为 nil（仅 mongodb 可使用外部 Source）")
 	}
 	return newStore(backend, db)
 }
@@ -129,7 +155,10 @@ func (s *Store) Close() error {
 		computeRegistries.Delete(h)
 		rcoreRegistryDrop(h)
 	}
-	return s.db.Close()
+	if s.db != nil {
+		return s.db.Close()
+	}
+	return nil
 }
 
 // queryPlan 对应 core QueryPlan::to_value。
@@ -139,27 +168,34 @@ type queryPlan struct {
 	Commands    []json.RawMessage `json:"commands"`
 	Postprocess json.RawMessage   `json:"postprocess"`
 	Sort        json.RawMessage   `json:"sort"`
+	Degraded    []any             `json:"degraded"`
 }
 
 // Query 执行 GQL 查询，返回文档列表。
 func (s *Store) Query(ctx context.Context, gql string, params map[string]any, actx *Context) ([]map[string]any, error) {
-	plan, err := s.plan(rcorePlanQuery, gql, params, actx)
+	plan, err := s.plan(ctx, rcorePlanQuery, gql, params, actx)
 	if err != nil {
-		return nil, err
+		return nil, s.normalizeProfileError(ctx, err)
 	}
+	s.emitPlanDegraded(ctx, plan.Degraded, "plan_degraded")
 	items, err := s.executePlan(ctx, plan)
 	if err != nil {
 		return nil, err
 	}
-	return s.finalize(ctx, plan.Postprocess, items, actx)
+	rows, err := s.finalize(ctx, plan.Postprocess, items, actx)
+	if err != nil {
+		return nil, s.normalizeProfileError(ctx, err)
+	}
+	return rows, nil
 }
 
 // QueryOne 执行 GQL 查询取第一条（core 自动注入 $limit(1)）。
 func (s *Store) QueryOne(ctx context.Context, gql string, params map[string]any, actx *Context) (map[string]any, error) {
-	plan, err := s.plan(rcorePlanQueryOne, gql, params, actx)
+	plan, err := s.plan(ctx, rcorePlanQueryOne, gql, params, actx)
 	if err != nil {
 		return nil, err
 	}
+	s.emitPlanDegraded(ctx, plan.Degraded, "plan_degraded")
 	items, err := s.executePlan(ctx, plan)
 	if err != nil {
 		return nil, err
@@ -207,6 +243,7 @@ func (s *Store) QueryWithCount(ctx context.Context, gql string, params map[strin
 	if err := callFFIInto(ret, &plan); err != nil {
 		return nil, err
 	}
+	s.emitPlanDegraded(ctx, plan.Degraded, "plan_degraded")
 
 	items, err := s.executePlan(ctx, &plan.queryPlan)
 	if err != nil {
@@ -238,6 +275,17 @@ func (s *Store) execCountScalar(ctx context.Context, cmd json.RawMessage) (float
 	if len(cmd) == 0 || string(cmd) == "null" {
 		return 0, fmt.Errorf("CountQueryPlan 缺少 countCommand")
 	}
+	if name, _ := commandSource(cmd); name != DefaultSource {
+		outcome, err := s.executeRawCommand(ctx, cmd)
+		if err != nil {
+			return 0, err
+		}
+		if len(outcome.Docs) == 0 {
+			return 0, nil
+		}
+		count, err := countFromRows(outcome.Docs)
+		return float64(count), err
+	}
 	tr, err := s.translateCommand(cmd)
 	if err != nil {
 		return 0, err
@@ -250,11 +298,11 @@ func (s *Store) execCountScalar(ctx context.Context, cmd json.RawMessage) (float
 	if err != nil {
 		return 0, err
 	}
-	conn, err := s.db.Conn(ctx)
+	conn, release, err := s.executor(ctx)
 	if err != nil {
-		return 0, fmt.Errorf("获取连接失败: %w", err)
+		return 0, err
 	}
-	defer func() { _ = conn.Close() }()
+	defer release()
 	var v any
 	if err := conn.QueryRowContext(ctx, stmt.Text, args...).Scan(&v); err != nil {
 		return 0, fmt.Errorf("count 执行失败: %w", err)
@@ -277,6 +325,7 @@ func (s *Store) execCountScalar(ctx context.Context, cmd json.RawMessage) (float
 }
 
 func (s *Store) plan(
+	ctx context.Context,
 	f func(uint64, unsafe.Pointer, unsafe.Pointer, unsafe.Pointer) unsafe.Pointer,
 	gql string, params map[string]any, actx *Context,
 ) (*queryPlan, error) {
@@ -295,8 +344,16 @@ func (s *Store) plan(
 		return nil, err
 	}
 	defer freeCArg(ctxP)
+	data, err := callFFI(f(s.currentHandle(), gqlP, paramsP, ctxP))
+	if err != nil {
+		return nil, err
+	}
+	data, err = s.applyRouteOverride(ctx, data)
+	if err != nil {
+		return nil, err
+	}
 	var plan queryPlan
-	if err := callFFIInto(f(s.currentHandle(), gqlP, paramsP, ctxP), &plan); err != nil {
+	if err := json.Unmarshal(data, &plan); err != nil {
 		return nil, err
 	}
 	return &plan, nil
@@ -314,17 +371,16 @@ func (s *Store) executePlan(ctx context.Context, plan *queryPlan) ([]map[string]
 	if len(plan.Commands) == 0 {
 		return nil, fmt.Errorf("QueryPlan 缺少命令序列")
 	}
-	conn, err := s.db.Conn(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("获取连接失败: %w", err)
+	var firstCmd map[string]any
+	if err := json.Unmarshal(plan.Commands[0], &firstCmd); err != nil {
+		return nil, fmt.Errorf("第一段命令解析失败: %w", err)
 	}
-	defer func() { _ = conn.Close() }()
-
-	t0, err := s.translateCommand(plan.Commands[0])
-	if err != nil {
-		return nil, err
+	if isVectorAggregate(firstCmd) {
+		// Vector degradation manages candidate execution and core replay. The
+		// first command must not be translated as unsupported vector SQL.
+		return s.executeAggregateCommand(ctx, firstCmd)
 	}
-	outcome, err := s.execTranslated(ctx, conn, t0)
+	outcome, err := s.executeRawCommand(ctx, plan.Commands[0])
 	if err != nil {
 		return nil, err
 	}
@@ -343,11 +399,7 @@ func (s *Store) executePlan(ctx context.Context, plan *queryPlan) ([]map[string]
 		if err != nil {
 			return nil, err
 		}
-		t1, err := s.translateCommand(b)
-		if err != nil {
-			return nil, err
-		}
-		o1, err := s.execTranslated(ctx, conn, t1)
+		o1, err := s.executeRawCommand(ctx, b)
 		if err != nil {
 			return nil, err
 		}

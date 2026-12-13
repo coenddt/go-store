@@ -16,6 +16,7 @@
 package gostore
 
 import (
+	"context"
 	"fmt"
 	"sort"
 	"strings"
@@ -115,16 +116,140 @@ func quoteIdentSQLite(ident string) string {
 
 // EnsureTables 为 schema 建主表与归档表（IF NOT EXISTS，幂等）。
 func (s *Store) EnsureTables(defn map[string]any) error {
-	stmts, err := CreateTableStatements(defn)
+	return s.EnsureTablesContext(context.Background(), defn)
+}
+
+// EnsureTablesContext executes CREATE TABLE on the ambient transaction when present.
+func (s *Store) EnsureTablesContext(ctx context.Context, defn map[string]any) error {
+	ctx = withDefinitionSource(ctx, defn)
+	backend := s.backend
+	sourceName := definitionSource(defn)
+	if route, present := routeFrom(ctx); present && route.Source != nil && *route.Source != "" {
+		sourceName = *route.Source
+	}
+	if registered, ok := s.source(sourceName); ok {
+		sqlSource, ok := registered.(*SQLSource)
+		if !ok {
+			return fmt.Errorf("DDL_SOURCE_UNSUPPORTED: 数据源 %q 不是 SQL source", sourceName)
+		}
+		backend = sqlSource.backend
+	} else if sourceName != DefaultSource {
+		return fmt.Errorf("ERR_DATASOURCE_NOT_REGISTERED: 数据源 %q 未注册，拒绝生成默认方言 DDL", sourceName)
+	}
+	var stmts []string
+	var err error
+	if backend == "sqlite" {
+		stmts, err = CreateTableStatements(defn)
+	} else {
+		stmts, err = CreateTableStatementsForBackend(backend, defn, true)
+	}
 	if err != nil {
 		return err
 	}
+	conn, release, err := s.executor(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
 	for _, stmt := range stmts {
-		if _, err := s.db.Exec(stmt); err != nil {
+		if _, err := conn.ExecContext(ctx, stmt); err != nil {
 			return fmt.Errorf("DDL 执行失败: %w\n语句: %s", err, stmt)
 		}
 	}
 	return nil
+}
+
+// AddMissingColumns adds declared columns absent from oldDefn to both the main
+// and archive tables. It does not widen types, delete fields or create indexes.
+// The caller supplies the authoritative old definition and ambient transaction.
+func (s *Store) AddMissingColumns(ctx context.Context, defn, oldDefn map[string]any) error {
+	oldFields, _ := oldDefn["fields"].(map[string]any)
+	stmts, err := AddColumnStatements(defn, oldFields)
+	if err != nil {
+		return err
+	}
+	conn, release, err := s.executor(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
+	for _, stmt := range stmts {
+		if _, err := conn.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("DDL 加列失败: %w\n语句: %s", err, stmt)
+		}
+	}
+	return nil
+}
+
+// AddColumnStatements returns SQLite ALTER TABLE statements for newly declared
+// fields. DEFAULT is rejected for object/array/vector, matching Node migration.
+func AddColumnStatements(defn map[string]any, oldFields map[string]any) ([]string, error) {
+	fields, _ := defn["fields"].(map[string]any)
+	names := make([]string, 0, len(fields))
+	for name := range fields {
+		if _, exists := oldFields[name]; !exists && name != "_id" {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	collection, _ := defn["collection"].(string)
+	if collection == "" {
+		collection, _ = defn["name"].(string)
+	}
+	table, err := pname(collection)
+	if err != nil {
+		return nil, err
+	}
+	deletedTable, err := pname(collection + "_deleted")
+	if err != nil {
+		return nil, err
+	}
+	database, _ := defn["database"].(string)
+	schema, _ := defn["schema"].(string)
+	table = QualifiedTable("sqlite", database, schema, table)
+	deletedTable = QualifiedTable("sqlite", database, schema, deletedTable)
+	stmts := []string{}
+	for _, name := range names {
+		field, _ := fields[name].(map[string]any)
+		if field == nil {
+			field = map[string]any{"type": fields[name]}
+		}
+		typ := "TEXT"
+		if declared, _ := field["type"].(string); declared != "" {
+			var ok bool
+			typ, ok = sqliteTypes[declared]
+			if !ok {
+				return nil, fmt.Errorf("新列 %s 类型 %s 未知", name, declared)
+			}
+		}
+		if field["default"] != nil {
+			switch field["type"] {
+			case "object", "array", "vector":
+				return nil, fmt.Errorf("MIGRATION_UNSUPPORTED: 新列 %q（%s 列）不支持 DEFAULT", name, field["type"])
+			}
+		}
+		column, err := pname(name)
+		if err != nil {
+			return nil, err
+		}
+		sqlType := quoteIdentSQLite(column) + " " + typ
+		for _, target := range []string{table, deletedTable} {
+			stmts = append(stmts, "ALTER TABLE "+target+" ADD COLUMN "+sqlType)
+		}
+	}
+	return stmts, nil
+}
+
+// CreateIndexStatements emits SQLite index DDL with Node-compatible vector
+// index feedback. Callers with a Store use CreateIndexes to receive events.
+func CreateIndexStatements(defn map[string]any, indexes []map[string]any) ([]string, error) {
+	return IndexStatementsForBackend("sqlite", defn, indexes)
+}
+
+// IndexStatementsForBackend emits ordinary and pgvector index DDL. Auxiliary
+// skips use the default logger; Store.CreateIndexes passes its feedback hook.
+func IndexStatementsForBackend(backend string, defn map[string]any, indexes []map[string]any) ([]string, error) {
+	return indexStatementsWithEvents(backend, defn, indexes, defaultDDLFeedback)
 }
 
 // buildTableColumns 生成主表列定义段：内置 _id 主键 + 声明字段列 + timestamps/owner
@@ -228,9 +353,11 @@ func CreateTableStatements(defn map[string]any) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	database, _ := defn["database"].(string)
+	schema, _ := defn["schema"].(string)
 	main := fmt.Sprintf("CREATE TABLE IF NOT EXISTS %s (%s)",
-		quoteIdentSQLite(mainTable), strings.Join(cols, ", "))
+		QualifiedTable("sqlite", database, schema, mainTable), strings.Join(cols, ", "))
 	deleted := fmt.Sprintf("CREATE TABLE IF NOT EXISTS %s (%s)",
-		quoteIdentSQLite(deletedTable), strings.Join(colsDeleted, ", "))
+		QualifiedTable("sqlite", database, schema, deletedTable), strings.Join(colsDeleted, ", "))
 	return []string{main, deleted}, nil
 }
